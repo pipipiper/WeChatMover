@@ -1,6 +1,6 @@
 import Foundation
 
-enum MigrationError: Error, LocalizedError {
+enum MigrationError: Error, LocalizedError, Equatable {
     case sourceMissing(String)
     case sourceIsSymlink(String)
     case targetAlreadyExists(String)
@@ -10,6 +10,7 @@ enum MigrationError: Error, LocalizedError {
     case notMigrated(String)
     case verifyFailed(String)
     case insufficientSpace(need: Int64, free: Int64)
+    case cancelled
 
     var errorDescription: String? {
         switch self {
@@ -22,15 +23,17 @@ enum MigrationError: Error, LocalizedError {
         case .unsafeToDeleteBackup(let p):
             return "软链不存在或目标不可达，删除备份不安全，已拒绝：\(p)"
         case .notMigrated(let p): return "该目录尚未迁移，无法还原：\(p)"
-        case .verifyFailed(let p): return "拷贝校验失败：\(p)"
+        case .verifyFailed(let p): return "拷贝校验失败（文件数或大小不一致）：\(p)"
         case .insufficientSpace(let need, let free):
             return "目标盘空间不足：需要 \(DiskProbe.formatBytes(need))，仅剩 \(DiskProbe.formatBytes(free))"
+        case .cancelled:
+            return "操作已取消，原数据未受影响。"
         }
     }
 }
 
-/// 迁移/还原核心：拷贝 → 校验 → 源改名 _backup → 建软链（失败自动回滚）。
-/// 备份保留在本地，确认迁移完好后由用户手动删除以释放空间。
+/// 迁移/还原核心：拷贝 → 校验（文件数+总字节数）→ 源改名 _backup → 建软链（失败或取消自动回滚）。
+/// 备份与外置副本均保留在原地，确认微信正常后由用户手动清理，绝不静默删除。
 /// 全部为同步实现，由调用方放到后台线程执行。
 enum Migrator {
 
@@ -38,11 +41,21 @@ enum Migrator {
         WeChatPaths.backupDirectory(for: source)
     }
 
+    private static func stagingURL(for source: URL, suffix: String = "_staging") -> URL {
+        source.deletingLastPathComponent()
+            .appendingPathComponent(source.lastPathComponent + suffix, isDirectory: true)
+    }
+
     // MARK: - 迁移
 
     /// 把 source 迁移到 target（target 必须不存在）。
     /// 完成后：source 是指向 target 的软链，原数据保留在同级的 `<原名>_backup`。
-    static func migrateItem(source: URL, target: URL) throws {
+    static func migrateItem(
+        source: URL,
+        target: URL,
+        cancelFlag: CancellationFlag? = nil,
+        onProgress: (@Sendable (Int64, String) -> Void)? = nil
+    ) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: source.path) else { throw MigrationError.sourceMissing(source.path) }
         guard !DiskProbe.isSymlink(source) else { throw MigrationError.sourceIsSymlink(source.path) }
@@ -53,20 +66,29 @@ enum Migrator {
             throw MigrationError.backupAlreadyExists(backup.path)
         }
 
-        let expectedSize = DiskProbe.directorySize(at: source)
-        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let expectedStats = DiskProbe.directoryStats(at: source)
 
-        // 1. 拷贝
+        // 1. 抗异常拷贝（支持进度、取消、.DS_Store 跳过与只读目录兼容）
         do {
-            try fm.copyItem(at: source, to: target)
+            try DirectoryCopier.copyDirectory(
+                from: source,
+                to: target,
+                cancelFlag: cancelFlag,
+                onProgress: onProgress
+            )
         } catch {
-            try? fm.removeItem(at: target)
+            try? DirectoryCopier.removeItemResilient(at: target)
             throw error
         }
 
-        // 2. 校验
-        guard DiskProbe.directorySize(at: target) == expectedSize else {
-            try? fm.removeItem(at: target)
+        if cancelFlag?.isCancelled == true {
+            try? DirectoryCopier.removeItemResilient(at: target)
+            throw MigrationError.cancelled
+        }
+
+        // 2. 校验（文件数与总字节数双校验）
+        guard DiskProbe.directoryStats(at: target) == expectedStats else {
+            try? DirectoryCopier.removeItemResilient(at: target)
             throw MigrationError.verifyFailed(target.path)
         }
 
@@ -75,17 +97,17 @@ enum Migrator {
             try fm.moveItem(at: source, to: backup)
             try fm.createSymbolicLink(at: source, withDestinationURL: target)
         } catch {
-            try? fm.removeItem(at: source)
+            try? DirectoryCopier.removeItemResilient(at: source)
             try? fm.moveItem(at: backup, to: source)
-            try? fm.removeItem(at: target)
+            try? DirectoryCopier.removeItemResilient(at: target)
             throw error
         }
 
         // 4. 确认软链可达；异常则整体回滚
         guard fm.fileExists(atPath: source.path) else {
-            try? fm.removeItem(at: source)
+            try? DirectoryCopier.removeItemResilient(at: source)
             try? fm.moveItem(at: backup, to: source)
-            try? fm.removeItem(at: target)
+            try? DirectoryCopier.removeItemResilient(at: target)
             throw MigrationError.verifyFailed("软链创建后目标不可达")
         }
     }
@@ -109,7 +131,7 @@ enum Migrator {
             }
         }
         let size = DiskProbe.directorySize(at: backup)
-        try fm.removeItem(at: backup)
+        try DirectoryCopier.removeItemResilient(at: backup)
         return size
     }
 
@@ -117,8 +139,13 @@ enum Migrator {
 
     /// 把已迁移的目录还原：
     /// - 本地 _backup 仍在 → 删软链 + 备份改名回原名（秒还原，外置盘副本保留不动）；
-    /// - _backup 已删 → 从外置盘拷回 → 校验 → 删目标。
-    static func restoreItem(source: URL, target: URL) throws {
+    /// - _backup 已删 → 先拷入临时暂存目录 → 双校验 → 删软链并原子改名回原位（外置盘副本保留不动，确认无误后可手动清理）。
+    static func restoreItem(
+        source: URL,
+        target: URL,
+        cancelFlag: CancellationFlag? = nil,
+        onProgress: (@Sendable (Int64, String) -> Void)? = nil
+    ) throws {
         let fm = FileManager.default
         guard DiskProbe.isSymlink(source) else { throw MigrationError.notMigrated(source.path) }
 
@@ -136,37 +163,25 @@ enum Migrator {
             return
         }
 
-        guard fm.fileExists(atPath: target.path) else { throw MigrationError.sourceMissing(target.path) }
-        let expectedSize = DiskProbe.directorySize(at: target)
-
-        // 1. 删软链（只删链接，不删数据）
-        try fm.removeItem(at: source)
-
-        // 2. 拷回原位
-        do {
-            try fm.copyItem(at: target, to: source)
-        } catch {
-            // 拷回失败：尽量恢复软链，数据仍在 target
-            try? fm.removeItem(at: source)
-            try? fm.createSymbolicLink(at: source, withDestinationURL: target)
-            throw error
-        }
-
-        // 3. 校验后删目标
-        guard DiskProbe.directorySize(at: source) == expectedSize else {
-            try? fm.removeItem(at: source)
-            try? fm.createSymbolicLink(at: source, withDestinationURL: target)
-            throw MigrationError.verifyFailed(source.path)
-        }
-        try? fm.removeItem(at: target)
+        try restoreByCopyingFromExternal(
+            source: source,
+            target: target,
+            markExistingBackup: false,
+            cancelFlag: cancelFlag,
+            onProgress: onProgress
+        )
     }
 
     // MARK: - 用外置数据覆盖内置
 
-    /// 用外置数据覆盖内置：当前内置数据先改名 _backup（安全网），再拷入外置数据并校验，
-    /// 失败整体回滚（_backup 改回原名）。源位是软链或 _backup 已存在时拒绝。
-    /// 外置数据全程不动。
-    static func overwriteLocalWithExternal(source: URL, target: URL) throws {
+    /// 用外置数据覆盖内置：先拷入临时暂存目录并校验，通过后才把当前内置数据改名 _backup（安全网）
+    /// 并把暂存目录改名回原位。拷贝中途失败或取消时，原内置数据全程未动；外置数据全程不动。
+    static func overwriteLocalWithExternal(
+        source: URL,
+        target: URL,
+        cancelFlag: CancellationFlag? = nil,
+        onProgress: (@Sendable (Int64, String) -> Void)? = nil
+    ) throws {
         let fm = FileManager.default
         // 双保险：可用条件在 UI 层已挡，这里再拒绝
         guard !DiskProbe.isSymlink(source) else { throw MigrationError.sourceIsSymlink(source.path) }
@@ -177,25 +192,44 @@ enum Migrator {
         }
         guard fm.fileExists(atPath: target.path) else { throw MigrationError.sourceMissing(target.path) }
         guard fm.fileExists(atPath: source.path) else { throw MigrationError.sourceMissing(source.path) }
-        let expectedSize = DiskProbe.directorySize(at: target)
 
-        // 1. 当前内置数据改名 _backup（安全网）
-        try fm.moveItem(at: source, to: backup)
+        let expectedStats = DiskProbe.directoryStats(at: target)
+        let staging = stagingURL(for: source, suffix: "_overwriting")
+        try? DirectoryCopier.removeItemResilient(at: staging)
 
-        // 2. 拷入外置数据；失败回滚
+        // 1. 先拷入暂存目录；失败或取消时原内置数据完全未动
         do {
-            try fm.copyItem(at: target, to: source)
+            try DirectoryCopier.copyDirectory(
+                from: target,
+                to: staging,
+                cancelFlag: cancelFlag,
+                onProgress: onProgress
+            )
         } catch {
-            try? fm.removeItem(at: source)
-            try? fm.moveItem(at: backup, to: source)
+            try? DirectoryCopier.removeItemResilient(at: staging)
             throw error
         }
 
-        // 3. 校验；失败回滚
-        guard DiskProbe.directorySize(at: source) == expectedSize else {
-            try? fm.removeItem(at: source)
+        if cancelFlag?.isCancelled == true {
+            try? DirectoryCopier.removeItemResilient(at: staging)
+            throw MigrationError.cancelled
+        }
+
+        // 2. 双校验；失败清理暂存并报错
+        guard DiskProbe.directoryStats(at: staging) == expectedStats else {
+            try? DirectoryCopier.removeItemResilient(at: staging)
+            throw MigrationError.verifyFailed(staging.path)
+        }
+
+        // 3. 原子切换：原内置 → _backup，暂存 → 原位；任一步失败回滚
+        try fm.moveItem(at: source, to: backup)
+        do {
+            try fm.moveItem(at: staging, to: source)
+        } catch {
+            try? DirectoryCopier.removeItemResilient(at: source)
             try? fm.moveItem(at: backup, to: source)
-            throw MigrationError.verifyFailed(source.path)
+            try? DirectoryCopier.removeItemResilient(at: staging)
+            throw error
         }
 
         // 4. 给安全网备份打标记（区别于"迁移中断残留"，后续可正常还原/清理）
@@ -206,7 +240,7 @@ enum Migrator {
     /// 覆盖安全网备份内的标记文件名（隐藏文件，指纹/大小统计均跳过）。
     static let overwriteBackupMarker = ".wcm_overwrite_backup"
 
-    /// 该 _backup 是否为「用外置数据覆盖内置」留下的安全网备份。
+    /// 该 _backup 是否为「用外置数据覆盖内置」或「从外置还原」留下的安全网备份。
     static func isOverwriteBackup(_ backup: URL) -> Bool {
         FileManager.default.fileExists(
             atPath: backup.appendingPathComponent(overwriteBackupMarker).path)
@@ -214,36 +248,83 @@ enum Migrator {
 
     // MARK: - 强制从外置盘还原
 
-    /// 强制从外置盘还原（外置数据比本地备份新时）：拷回 → 校验 → 删外置副本。
-    /// 本地 _backup 绝不自动删除（备份只能由用户手动清理）；保留并打「覆盖安全网」标记，
-    /// 避免被误判为「迁移中断残留」。
-    static func restoreItemFromExternal(source: URL, target: URL) throws {
+    /// 强制从外置盘还原（外置数据比本地备份新时）：先拷入暂存 → 双校验 → 原子换回原位。
+    /// 本地 _backup 与外置副本均绝不静默删除（由用户确认微信正常后手动清理）；
+    /// 本地 _backup 保留并打「覆盖安全网」标记，避免被误判为「迁移中断残留」。
+    static func restoreItemFromExternal(
+        source: URL,
+        target: URL,
+        cancelFlag: CancellationFlag? = nil,
+        onProgress: (@Sendable (Int64, String) -> Void)? = nil
+    ) throws {
+        try restoreByCopyingFromExternal(
+            source: source,
+            target: target,
+            markExistingBackup: true,
+            cancelFlag: cancelFlag,
+            onProgress: onProgress
+        )
+    }
+
+    /// 从外置盘拷贝还原的统一实现（暂存目录原子切换，失败/取消时原软链不受影响，外置副本保留不动）。
+    private static func restoreByCopyingFromExternal(
+        source: URL,
+        target: URL,
+        markExistingBackup: Bool,
+        cancelFlag: CancellationFlag?,
+        onProgress: (@Sendable (Int64, String) -> Void)?
+    ) throws {
         let fm = FileManager.default
         guard DiskProbe.isSymlink(source) else { throw MigrationError.notMigrated(source.path) }
         guard fm.fileExists(atPath: target.path) else { throw MigrationError.sourceMissing(target.path) }
+
         let backup = backupURL(for: source)
-        let expectedSize = DiskProbe.directorySize(at: target)
+        let expectedStats = DiskProbe.directoryStats(at: target)
+        let staging = stagingURL(for: source, suffix: "_restoring")
+        try? DirectoryCopier.removeItemResilient(at: staging)
 
-        // 1. 删软链（只删链接，不删数据）
-        try fm.removeItem(at: source)
-
-        // 2. 拷回原位
+        // 1. 先拷入同级暂存目录（此时原软链完全不动，取消或失败零损伤）
         do {
-            try fm.copyItem(at: target, to: source)
+            try DirectoryCopier.copyDirectory(
+                from: target,
+                to: staging,
+                cancelFlag: cancelFlag,
+                onProgress: onProgress
+            )
         } catch {
-            try? fm.removeItem(at: source)
-            try? fm.createSymbolicLink(at: source, withDestinationURL: target)
+            try? DirectoryCopier.removeItemResilient(at: staging)
             throw error
         }
 
-        // 3. 校验后删外置副本；本地 _backup 保留并打「覆盖安全网」标记（备份只能人工删除）
-        guard DiskProbe.directorySize(at: source) == expectedSize else {
-            try? fm.removeItem(at: source)
-            try? fm.createSymbolicLink(at: source, withDestinationURL: target)
-            throw MigrationError.verifyFailed(source.path)
+        if cancelFlag?.isCancelled == true {
+            try? DirectoryCopier.removeItemResilient(at: staging)
+            throw MigrationError.cancelled
         }
-        try? fm.removeItem(at: target)
-        if fm.fileExists(atPath: backup.path) {
+
+        // 2. 双校验
+        guard DiskProbe.directoryStats(at: staging) == expectedStats else {
+            try? DirectoryCopier.removeItemResilient(at: staging)
+            throw MigrationError.verifyFailed(staging.path)
+        }
+
+        // 3. 删软链并把暂存改名回原位（同卷原子改名）；失败恢复软链
+        let dest = try? fm.destinationOfSymbolicLink(atPath: source.path)
+        try fm.removeItem(at: source)
+        do {
+            try fm.moveItem(at: staging, to: source)
+        } catch {
+            try? DirectoryCopier.removeItemResilient(at: source)
+            if let dest {
+                try? fm.createSymbolicLink(atPath: source.path, withDestinationPath: dest)
+            } else {
+                try? fm.createSymbolicLink(at: source, withDestinationURL: target)
+            }
+            try? DirectoryCopier.removeItemResilient(at: staging)
+            throw error
+        }
+
+        // 4. 外置副本保留不动（安全设计）；若本地 _backup 仍在，打「覆盖安全网」标记以便后续清理或反悔还原
+        if markExistingBackup, fm.fileExists(atPath: backup.path) {
             fm.createFile(atPath: backup.appendingPathComponent(Self.overwriteBackupMarker).path,
                           contents: Data())
         }
@@ -270,9 +351,8 @@ enum Migrator {
                 return
             }
             // 当前内置数据（外置拷入的）暂存，备份回位后删除；失败回滚
-            let staging = source.deletingLastPathComponent()
-                .appendingPathComponent(source.lastPathComponent + "_restoring", isDirectory: true)
-            try? fm.removeItem(at: staging)
+            let staging = stagingURL(for: source, suffix: "_restoring")
+            try? DirectoryCopier.removeItemResilient(at: staging)
             try fm.moveItem(at: source, to: staging)
             do {
                 try fm.moveItem(at: backup, to: source)
@@ -280,7 +360,9 @@ enum Migrator {
                 try? fm.moveItem(at: staging, to: source)
                 throw error
             }
-            try? fm.removeItem(at: staging)
+            // 备份已回位，移除安全网标记文件（恢复干净目录）
+            try? fm.removeItem(at: source.appendingPathComponent(Self.overwriteBackupMarker))
+            try? DirectoryCopier.removeItemResilient(at: staging)
             return
         }
 
@@ -295,13 +377,19 @@ enum Migrator {
             if let dest { try? fm.createSymbolicLink(atPath: source.path, withDestinationPath: dest) }
             throw error
         }
+        try? fm.removeItem(at: source.appendingPathComponent(Self.overwriteBackupMarker))
     }
 
     // MARK: - 转移已迁移数据到新位置
 
     /// 已迁移状态下更改目标位置：把数据从旧位置（当前软链指向）转移到 newTarget，
-    /// 然后把软链换指向新位置。拷贝 → 校验 → 换指向 → 删旧数据；失败回滚（软链指回旧位置、删新副本）。
-    static func relocateItem(source: URL, newTarget: URL) throws {
+    /// 然后把软链换指向新位置。拷贝 → 校验 → 换指向 → 删旧数据；失败或取消自动回滚。
+    static func relocateItem(
+        source: URL,
+        newTarget: URL,
+        cancelFlag: CancellationFlag? = nil,
+        onProgress: (@Sendable (Int64, String) -> Void)? = nil
+    ) throws {
         let fm = FileManager.default
         guard DiskProbe.isSymlink(source) else { throw MigrationError.notMigrated(source.path) }
         let dest = try fm.destinationOfSymbolicLink(atPath: source.path)
@@ -314,20 +402,29 @@ enum Migrator {
         guard fm.fileExists(atPath: oldTarget.path) else {
             throw MigrationError.sourceMissing(oldTarget.path)
         }
-        let expectedSize = DiskProbe.directorySize(at: oldTarget)
-        try fm.createDirectory(at: newTarget.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let expectedStats = DiskProbe.directoryStats(at: oldTarget)
 
         // 1. 拷贝到新位置
         do {
-            try fm.copyItem(at: oldTarget, to: newTarget)
+            try DirectoryCopier.copyDirectory(
+                from: oldTarget,
+                to: newTarget,
+                cancelFlag: cancelFlag,
+                onProgress: onProgress
+            )
         } catch {
-            try? fm.removeItem(at: newTarget)
+            try? DirectoryCopier.removeItemResilient(at: newTarget)
             throw error
         }
 
-        // 2. 校验
-        guard DiskProbe.directorySize(at: newTarget) == expectedSize else {
-            try? fm.removeItem(at: newTarget)
+        if cancelFlag?.isCancelled == true {
+            try? DirectoryCopier.removeItemResilient(at: newTarget)
+            throw MigrationError.cancelled
+        }
+
+        // 2. 双校验
+        guard DiskProbe.directoryStats(at: newTarget) == expectedStats else {
+            try? DirectoryCopier.removeItemResilient(at: newTarget)
             throw MigrationError.verifyFailed(newTarget.path)
         }
 
@@ -338,7 +435,7 @@ enum Migrator {
         } catch {
             try? fm.removeItem(at: source)
             try? fm.createSymbolicLink(at: source, withDestinationURL: oldTarget)
-            try? fm.removeItem(at: newTarget)
+            try? DirectoryCopier.removeItemResilient(at: newTarget)
             throw error
         }
 
@@ -346,12 +443,12 @@ enum Migrator {
         guard fm.fileExists(atPath: source.path) else {
             try? fm.removeItem(at: source)
             try? fm.createSymbolicLink(at: source, withDestinationURL: oldTarget)
-            try? fm.removeItem(at: newTarget)
+            try? DirectoryCopier.removeItemResilient(at: newTarget)
             throw MigrationError.verifyFailed("软链换指向后目标不可达")
         }
 
         // 5. 校验通过后删除旧位置数据
-        try? fm.removeItem(at: oldTarget)
+        try? DirectoryCopier.removeItemResilient(at: oldTarget)
     }
 
     // MARK: - 不转移改指（新位置已有数据，仅换软链指向）

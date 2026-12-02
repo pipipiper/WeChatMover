@@ -16,7 +16,7 @@ func itemState(at source: URL) -> ItemState {
     if DiskProbe.isSymlink(source) {
         return fm.fileExists(atPath: source.path) ? .migrated : .brokenSymlink
     }
-    // 「用外置数据覆盖内置」留下的安全网备份带标记，不算中断残留
+    // 「用外置数据覆盖内置」/「从外置还原」留下的安全网备份带标记，不算中断残留
     let backup = WeChatPaths.backupDirectory(for: source)
     let backupExists = fm.fileExists(atPath: backup.path)
     let interruptedResidue = backupExists && !Migrator.isOverwriteBackup(backup)
@@ -56,10 +56,18 @@ final class AppViewModel: ObservableObject {
     @Published var targetBase: URL? = nil
     @Published var targetFSType: String? = nil
     @Published var targetFreeSpace: Int64? = nil
+    @Published var targetIsReadOnly = false
+    @Published var targetIsRemoteOrCloud = false
+    @Published var targetIsInsideContainer = false
+    @Published var targetIsInternalVolume = false
     @Published var containerReadable = true
     @Published var logs: [String] = []
     @Published var isBusy = false
     @Published var progress: Double = 0
+    @Published var progressCopiedBytes: Int64 = 0
+    @Published var progressTotalBytes: Int64 = 0
+    @Published var progressCurrentItem: String = ""
+    @Published var isCancelling = false
     @Published var lastError: String? = nil {
         didSet { if lastError != nil { activeDialog = .error } }
     }
@@ -76,9 +84,13 @@ final class AppViewModel: ObservableObject {
     @Published var resignGuideReason: ResignGuideReason = .appManagementDenied
     /// 冲突的目标路径（仅供确认框文案与删除用）。
     @Published var conflictingTargetPaths: [String] = []
+    /// 冲突目标的完整性与大小预检结果（避免用户把中断残缺的外置目录当成完整数据直接收养）。
+    @Published var conflictExternalSize: Int64 = 0
+    @Published var conflictLocalSize: Int64 = 0
+    @Published var conflictHasCompleteManifest = false
     /// 外置 WeChatData 占用大小（refresh 慢速统计填充；nil = 未统计）。
     @Published var externalDataSize: Int64? = nil
-    /// 中性提示弹窗（非失败，如"数据仍在使用中"）。
+    /// 中性提示弹窗（非失败，如"数据仍在使用中"、"已取消"）。
     @Published var notice: String? = nil {
         didSet { if notice != nil { activeDialog = .notice } }
     }
@@ -98,6 +110,12 @@ final class AppViewModel: ObservableObject {
 
     /// 「还原外置」确认后要走的实际路径：true = 强制从外置拷回（外置更新分支）。
     private var pendingRestoreForceExternal = false
+    /// 当前运行中的长耗时拷贝取消句柄。
+    private var activeCancelFlag: CancellationFlag? = nil
+    /// refresh 代际号：忽略被新 refresh 覆盖的旧后台结果，避免竞态回写。
+    private var refreshGeneration = 0
+    /// 迁移/收养后等待重签名完成再弹权限指引，避免覆盖 App 管理受阻指引。
+    private var pendingShowGuideAfterResign = false
 
     // 兼容既有测试的只读映射（弹窗语义不变）。
     var showExistingTargetConfirm: Bool { activeDialog == .existingTarget }
@@ -134,6 +152,7 @@ final class AppViewModel: ObservableObject {
     var localItems: [ItemStatus] { items.filter { $0.state == .local } }
     var migratedItems: [ItemStatus] { items.filter { $0.state == .migrated } }
     var brokenItems: [ItemStatus] { items.filter { $0.state == .brokenSymlink } }
+    var symlinkedItems: [ItemStatus] { items.filter { $0.state == .migrated || $0.state == .brokenSymlink } }
     var interruptedItems: [ItemStatus] { items.filter { $0.state == .interrupted } }
     var backupItems: [ItemStatus] { items.filter { $0.hasBackup } }
     var totalLocalSize: Int64 { localItems.reduce(0) { $0 + $1.size } }
@@ -153,6 +172,11 @@ final class AppViewModel: ObservableObject {
         return DiskProbe.isAPFS(fsTypeName: fs)
     }
 
+    /// 目标位置是否命中硬性阻塞（容器内部 / 网络或云盘 / 只读卷）。
+    var isTargetBlocked: Bool {
+        targetIsInsideContainer || targetIsRemoteOrCloud || targetIsReadOnly
+    }
+
     /// 微信版本相对上次签名是否变化（提示需要重签名）。
     var wechatVersionChanged: Bool {
         guard let current = wechat.version else { return false }
@@ -162,10 +186,10 @@ final class AppViewModel: ObservableObject {
 
     /// 迁移按钮是否可用。微信正在运行不再禁用按钮：
     /// 点击后由 requestMigration() 弹确认框引导退出微信。
-    /// 非 APFS 目标卷不禁止（横幅与确认框给强提示）。
+    /// 非 APFS 目标卷不禁止（横幅与确认框给强提示），但只读卷/网络盘/云盘/容器内目录必须禁止。
     var canMigrate: Bool {
         wechat.isInstalled && !wechat.isAppStoreVersion
-            && !localItems.isEmpty && targetBase != nil
+            && !localItems.isEmpty && targetBase != nil && !isTargetBlocked
             && containerReadable && interruptedItems.isEmpty && !isBusy && !isQuittingWeChat
     }
 
@@ -232,6 +256,31 @@ final class AppViewModel: ObservableObject {
             && !backupItems.isEmpty
     }
 
+    /// 冲突的外置目录是否大概率来自上次迁移中断（缺完整清单，或明显小于本机数据）。
+    var isConflictExternalLikelyIncomplete: Bool {
+        !conflictHasCompleteManifest
+            || (conflictLocalSize > 0 && conflictExternalSize < conflictLocalSize)
+    }
+
+    /// 目标冲突弹窗说明文案（显式列出本机与外置大小对比及风险提示）。
+    var existingTargetMessage: String {
+        let sizeLine = "本机数据：约 \(DiskProbe.formatBytes(conflictLocalSize)) · 外置已有数据：约 \(DiskProbe.formatBytes(conflictExternalSize))"
+        let pathList = conflictingTargetPaths.joined(separator: "\n")
+        if isConflictExternalLikelyIncomplete {
+            return "以下 \(conflictingTargetPaths.count) 个位置已存在数据：\n\(pathList)\n\n\(sizeLine)\n\n⚠️ 外置目录缺少完整迁移清单或数据量小于本机，很可能是上次迁移中断（关机、重启或拔盘）留下的残缺副本！强烈建议选择「删除残留数据并重新迁移」，切勿直接使用残缺的外置数据。"
+        }
+        return "以下 \(conflictingTargetPaths.count) 个位置已存在完整迁移数据：\n\(pathList)\n\n\(sizeLine)\n\n可直接使用外置已有数据（本机数据会保留为 _backup，无需拷贝），或删除旧数据后重新迁移（删除不可恢复）。"
+    }
+
+    /// 断链软链当前指向的路径摘要（帮助用户排查硬盘未挂载或盘符改名）。
+    var brokenTargetSummary: String? {
+        let targets = brokenItems.compactMap { item -> String? in
+            try? FileManager.default.destinationOfSymbolicLink(atPath: item.source.path)
+        }
+        guard let first = targets.first else { return nil }
+        return targets.count == 1 ? first : "\(first) 等 \(targets.count) 处"
+    }
+
     // MARK: - 展示模型（状态 → 横幅/卡片，纯映射，可单测）
 
     /// 目标磁盘显示名（卷名，取不到用文件夹名）。
@@ -260,6 +309,9 @@ final class AppViewModel: ObservableObject {
         if wechat.isAppStoreVersion { issues.append("App Store 版微信不受支持") }
         if !containerReadable { issues.append("需要完全磁盘访问权限") }
         if !interruptedItems.isEmpty { issues.append("存在迁移中断残留") }
+        if targetIsReadOnly { issues.append("目标磁盘为只读状态，无法写入") }
+        if targetIsRemoteOrCloud { issues.append("目标位置为网络硬盘或云盘同步目录") }
+        if targetIsInsideContainer { issues.append("目标位置不能位于微信数据容器内部") }
         if wechat.signature == .broken { issues.append("应用签名已失效") }
         if wechat.signature == .validOfficial && !migratedItems.isEmpty {
             issues.append("微信已恢复官方签名，需重新签名后才能正常打开")
@@ -273,7 +325,7 @@ final class AppViewModel: ObservableObject {
         if isQuittingWeChat { return .busy(.quittingWeChat, progress: nil) }
         if isResigning { return .busy(.resigning, progress: nil) }
         if let busyKind {
-            return .busy(busyKind, progress: busyKind == .migrating ? progress : nil)
+            return .busy(busyKind, progress: busyKind.supportsProgress ? progress : nil)
         }
         if let migrationOutcome {
             switch migrationOutcome {
@@ -294,8 +346,11 @@ final class AppViewModel: ObservableObject {
         if isBackupOnlyState {
             return .backupOnly(count: backupItems.count, bytes: totalBackupSize)
         }
-        guard brokenItems.isEmpty else { return .blocked(.diskDisconnected) }
+        guard brokenItems.isEmpty else { return .blocked(.diskDisconnected(detail: brokenTargetSummary)) }
         guard targetBase != nil else { return .blocked(.noDestination) }
+        if targetIsInsideContainer { return .blocked(.destinationInsideContainer) }
+        if targetIsRemoteOrCloud { return .blocked(.destinationUnsupportedRemote) }
+        if targetIsReadOnly { return .blocked(.destinationReadOnly(fsType: targetFSType)) }
         // 非 APFS 不再阻塞：ready 横幅给强提示，由用户自行决定
         if sizesLoaded, !localItems.isEmpty,
            let free = targetFreeSpace, free < totalLocalSize {
@@ -362,7 +417,7 @@ final class AppViewModel: ObservableObject {
             return BannerModel(
                 tone: .danger, symbol: "xmark.octagon.fill",
                 title: "暂不支持 App Store 版微信",
-                message: "App Store 版受沙盒限制，迁移后软链会失效。请从官网下载 DMG 版覆盖安装。",
+                message: "App Store 版受沙盒限制，迁移后软链会失效。请从官网下载 DMG 版覆盖安装（原有记录不会丢失）。",
                 fix: .openOfficialDownload)
         case .containerUnreadable:
             return BannerModel(
@@ -375,16 +430,39 @@ final class AppViewModel: ObservableObject {
                 tone: .warning, symbol: "exclamationmark.triangle.fill",
                 title: "检测到迁移中断残留",
                 message: "上次迁移中途失败留下了 _backup 目录。请手工检查（一般把 _backup 改名回原名即可恢复）后再操作。")
-        case .diskDisconnected:
+        case .diskDisconnected(let detail):
+            let extra = detail.map { "（原链接指向：\($0)）" } ?? ""
             return BannerModel(
                 tone: .warning, symbol: "exclamationmark.triangle.fill",
                 title: "外置硬盘未连接",
-                message: "迁移目标不可达。请先连接硬盘再打开微信，否则微信会在 Mac 上新建空数据目录。")
+                message: "迁移目标不可达\(extra)。请先确认硬盘已在访达中正常挂载再打开微信；若硬盘改了名或更换了目录，可点下方「更改…」改指到新位置。")
         case .noDestination:
             return BannerModel(
                 tone: .info, symbol: "externaldrive",
                 title: "选择目标位置",
                 message: "在外置硬盘上选择一个文件夹，用于存放迁移后的微信数据。",
+                fix: .chooseDestination)
+        case .destinationInsideContainer:
+            return BannerModel(
+                tone: .danger, symbol: "xmark.octagon.fill",
+                title: "目标位置无效",
+                message: "不能选择微信数据容器内部作为目标文件夹，请改选外置硬盘上的文件夹。",
+                fix: .chooseDestination)
+        case .destinationUnsupportedRemote:
+            return BannerModel(
+                tone: .danger, symbol: "xmark.octagon.fill",
+                title: "不支持网络硬盘或云盘目录",
+                message: "微信数据库需要本地磁盘随机读写，不支持 NAS / SMB 网络挂载盘或 iCloud / OneDrive 等云盘同步目录。请改选直连 Mac 的本地外置硬盘。",
+                fix: .chooseDestination)
+        case .destinationReadOnly(let fsType):
+            let isNTFS = fsType?.lowercased().contains("ntfs") == true
+            let msg = isNTFS
+                ? "目标硬盘当前为只读状态（macOS 默认无法向 NTFS 格式硬盘写入数据）。请先备份盘内重要文件，在「磁盘工具」中抹掉为 APFS 格式，或更换其他可写硬盘。"
+                : "目标磁盘当前为只读卷或当前用户无写入权限，无法迁移数据。请更换可写的外置硬盘文件夹。"
+            return BannerModel(
+                tone: .danger, symbol: "lock.fill",
+                title: isNTFS ? "目标硬盘（NTFS）为只读状态" : "目标位置不可写入",
+                message: msg,
                 fix: .chooseDestination)
         case .insufficientSpace(let need, let free):
             return BannerModel(
@@ -396,19 +474,20 @@ final class AppViewModel: ObservableObject {
     }
 
     private static func bannerForBusy(_ kind: BusyKind, progress: Double?) -> BannerModel {
+        let percent = Int(((progress ?? 0) * 100).rounded())
         switch kind {
         case .migrating:
-            let percent = Int(((progress ?? 0) * 100).rounded())
             return BannerModel(
                 tone: .info, symbol: "arrow.triangle.2.circlepath",
                 title: "正在迁移… \(percent)%",
-                message: "迁移期间请不要退出微信或拔出硬盘。",
+                message: "迁移期间请不要打开微信或拔出硬盘。",
                 progress: progress)
         case .restoring:
             return BannerModel(
                 tone: .info, symbol: "arrow.triangle.2.circlepath",
-                title: "正在还原外置数据到 Mac…",
-                message: "还原期间请不要打开微信或拔出硬盘。")
+                title: "正在还原外置数据到 Mac… \(percent)%",
+                message: "还原期间请不要打开微信或拔出硬盘。",
+                progress: progress)
         case .restoringBackups:
             return BannerModel(
                 tone: .info, symbol: "arrow.triangle.2.circlepath",
@@ -419,11 +498,17 @@ final class AppViewModel: ObservableObject {
                 tone: .info, symbol: "arrow.triangle.2.circlepath",
                 title: "正在比对数据新旧…",
                 message: "对比本地备份与外置硬盘上的数据，大目录可能需要几秒。")
+        case .inspectingConflict:
+            return BannerModel(
+                tone: .info, symbol: "magnifyingglass",
+                title: "正在检查外置已有数据…",
+                message: "核对本机与外置数据大小及迁移清单，确认外置副本是否完整。")
         case .overwriting:
             return BannerModel(
                 tone: .info, symbol: "arrow.triangle.2.circlepath",
-                title: "正在用外置数据覆盖内置…",
-                message: "覆盖期间请不要打开微信或拔出硬盘；原内置数据已保留为 _backup。")
+                title: "正在用外置数据覆盖内置… \(percent)%",
+                message: "覆盖期间请不要打开微信或拔出硬盘；原内置数据会保留为 _backup。",
+                progress: progress)
         case .deletingBackups:
             return BannerModel(
                 tone: .info, symbol: "arrow.triangle.2.circlepath",
@@ -440,7 +525,6 @@ final class AppViewModel: ObservableObject {
                 title: "正在清理外置数据…",
                 message: "删除期间请不要拔出硬盘。")
         case .relocating:
-            let percent = Int(((progress ?? 0) * 100).rounded())
             return BannerModel(
                 tone: .info, symbol: "arrow.triangle.2.circlepath",
                 title: "正在转移微信数据到新位置… \(percent)%",
@@ -500,11 +584,17 @@ final class AppViewModel: ObservableObject {
                                    iconUsesAccent: true)
         }
         let value = targetFreeSpace.map { DiskProbe.formatBytes($0) + " 可用" } ?? "—"
-        let detail = "\(destinationName) · \(targetFSType ?? "未知格式")"
+        let suffix = targetIsReadOnly ? " · 只读" : (targetIsRemoteOrCloud ? " · 网络/云盘" : "")
+        let detail = "\(destinationName) · \(targetFSType ?? "未知格式")\(suffix)"
         var tone: StatusTone = .neutral
-        if !isTargetAPFS { tone = .warning }
-        if sizesLoaded, !localItems.isEmpty,
-           let free = targetFreeSpace, free < totalLocalSize { tone = .warning }
+        if isTargetBlocked {
+            tone = .danger
+        } else if !isTargetAPFS {
+            tone = .warning
+        } else if sizesLoaded, !localItems.isEmpty,
+                  let free = targetFreeSpace, free < totalLocalSize {
+            tone = .warning
+        }
         return StatusCardModel(id: "destination", title: "目标磁盘", value: value,
                                detail: detail, symbol: "externaldrive.fill", tone: tone,
                                iconUsesAccent: true)
@@ -538,19 +628,102 @@ final class AppViewModel: ObservableObject {
     /// 迁移确认框摘要（规范 6.3：数据大小、目标路径、提醒）。非 APFS 附加强警示。
     var migrateConfirmMessage: String {
         let names = localItems.map { Copywriting.itemName($0.subdir) }.joined(separator: "、")
-        var msg = "将迁移 \(names)（共 \(DiskProbe.formatBytes(totalLocalSize))）到 \(targetBase?.path ?? "")。\n\n"
-            + "微信将先退出；迁移期间请不要拔出硬盘。"
+        let sizeText = sizesLoaded ? "共 \(DiskProbe.formatBytes(totalLocalSize))" : "开始前将自动统计大小"
+        var msg = "将迁移 \(names)（\(sizeText)）到 \(targetBase?.path ?? "")。\n\n"
+            + "微信将先退出；迁移期间请不要打开微信或拔出硬盘，过程支持随时取消。"
         if !isTargetAPFS, let fs = targetFSType {
             msg += "\n\n⚠️ 注意：目标磁盘格式为 \(fs)，不是 APFS。非 APFS 磁盘可能出现存储膨胀、性能下降等问题，强烈建议改用 APFS 磁盘。"
+        }
+        if targetIsInternalVolume {
+            msg += "\n\nℹ️ 提示：所选目标位于 Mac 内置盘，迁移至此不会释放 Mac 内置空间。"
         }
         return msg
     }
 
-    // MARK: - 刷新（渐进式并行加载）
+    // MARK: - 取消当前长操作
+
+    /// 取消正在进行中的拷贝类操作（迁移 / 还原 / 转移 / 覆盖）。
+    func cancelCurrentOperation() {
+        guard let flag = activeCancelFlag, !isCancelling else { return }
+        isCancelling = true
+        flag.cancel()
+        log("已请求取消当前操作，正在安全停止并清理临时文件…")
+    }
+
+    private func beginCopyOperation(kind: BusyKind) -> CancellationFlag {
+        let flag = CancellationFlag()
+        activeCancelFlag = flag
+        isBusy = true
+        busyKind = kind
+        isCancelling = false
+        progress = 0
+        progressCopiedBytes = 0
+        progressTotalBytes = 0
+        progressCurrentItem = ""
+        return flag
+    }
+
+    private func endCopyOperation() {
+        activeCancelFlag = nil
+        isBusy = false
+        busyKind = nil
+        isCancelling = false
+        progressCurrentItem = ""
+    }
+
+    private func updateProgress(copied: Int64, total: Int64, currentItem: String) {
+        progressCopiedBytes = copied
+        progressTotalBytes = total
+        progressCurrentItem = currentItem
+        let denom = max(total, 1)
+        progress = min(Double(copied) / Double(denom), 0.99)
+    }
+
+    /// 供后台拷贝线程回调主线程更新进度的 Sendable 闭包（避免在 Task.detached 内嵌套捕获 weak var self）。
+    private func makeProgressReporter() -> @Sendable (Int64, Int64, String) -> Void {
+        { [weak self] copied, total, itemName in
+            Task { @MainActor [weak self] in
+                self?.updateProgress(copied: copied, total: total, currentItem: itemName)
+            }
+        }
+    }
+
+    // MARK: - 目标卷属性探测
+
+    private struct TargetProbeResult: Sendable {
+        var fsType: String?
+        var freeSpace: Int64?
+        var isReadOnly: Bool
+        var isRemoteOrCloud: Bool
+        var isInsideContainer: Bool
+        var isInternalVolume: Bool
+    }
+
+    private nonisolated static func probeTarget(path: String, containerRoot: URL) -> TargetProbeResult {
+        let exists = FileManager.default.fileExists(atPath: path)
+        let fsType = exists ? DiskProbe.volumeFSType(path: path) : nil
+        let free = exists ? DiskProbe.freeSpace(path: path) : nil
+        let isReadOnly = exists ? DiskProbe.isVolumeReadOnly(path: path) : false
+        let isRemoteOrCloud = DiskProbe.isCloudSyncPath(path) || (exists && DiskProbe.isNetworkVolume(path: path))
+        let isInsideContainer = DiskProbe.isPathInside(path, directory: containerRoot)
+        let isInternalVolume = exists ? DiskProbe.isSameVolume(path1: path, path2: NSHomeDirectory()) : false
+        return TargetProbeResult(
+            fsType: fsType,
+            freeSpace: free,
+            isReadOnly: isReadOnly,
+            isRemoteOrCloud: isRemoteOrCloud,
+            isInsideContainer: isInsideContainer,
+            isInternalVolume: isInternalVolume
+        )
+    }
+
+    // MARK: - 刷新（渐进式并行加载 + 代际防竞态）
 
     /// 每类字段独立后台填充：版本/来源与磁盘余量秒出，数据大小"统计中…"，
     /// 签名校验不在启动路径（默认"未检测"，由用户手动触发或重签名后自动跑）。
     func refresh() {
+        refreshGeneration += 1
+        let gen = refreshGeneration
         isLoading = true
         sizesLoaded = false
         let containerRoot = self.containerRoot
@@ -562,19 +735,14 @@ final class AppViewModel: ObservableObject {
         // 1) 微信本体检测：只读 /Applications/WeChat.app 的 Info.plist，毫秒级。
         Task.detached { [weak self] in
             let info = WeChatDetector.detect()
-            await self?.applyWeChat(info)
+            await self?.applyWeChat(info, generation: gen)
         }
 
-        // 2) 磁盘余量与目标卷格式：statfs，秒出。
+        // 2) 磁盘余量与目标卷属性：statfs，秒出。
         Task.detached { [weak self] in
             let homeFree = DiskProbe.freeSpace(path: NSHomeDirectory())
-            var fsType: String? = nil
-            var free: Int64? = nil
-            if let savedTarget {
-                fsType = DiskProbe.volumeFSType(path: savedTarget)
-                free = DiskProbe.freeSpace(path: savedTarget)
-            }
-            await self?.applyDiskInfo(homeFree: homeFree, targetFSType: fsType, targetFree: free)
+            let probe = savedTarget.map { Self.probeTarget(path: $0, containerRoot: containerRoot) }
+            await self?.applyDiskInfo(homeFree: homeFree, probe: probe, generation: gen)
         }
 
         // 3) 容器状态（首次可能触发 TCC 授权弹窗，先出状态不含大小），
@@ -590,7 +758,7 @@ final class AppViewModel: ObservableObject {
                 return ItemStatus(subdir: subdir, source: source, state: state,
                                   size: 0, hasBackup: hasBackup, backupSize: 0)
             }
-            await self?.applyItems(items, readable: readable)
+            await self?.applyItems(items, readable: readable, generation: gen)
 
             // 慢速：递归统计大小（含备份大小），完成后单独填充。
             var sized = items
@@ -608,7 +776,7 @@ final class AppViewModel: ObservableObject {
                         at: WeChatPaths.backupDirectory(for: sized[i].source))
                 }
             }
-            await self?.applySizes(sized)
+            await self?.applySizes(sized, generation: gen)
 
             // 外置 WeChatData 占用（状态面板展示；可能分钟级，放最后）。
             var extSize: Int64? = nil
@@ -618,7 +786,7 @@ final class AppViewModel: ObservableObject {
                     extSize = DiskProbe.directorySize(at: root)
                 }
             }
-            await self?.applyExternalDataSize(extSize)
+            await self?.applyExternalDataSize(extSize, generation: gen)
         }
     }
 
@@ -627,7 +795,8 @@ final class AppViewModel: ObservableObject {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
     }
 
-    private func applyWeChat(_ info: WeChatInfo) {
+    private func applyWeChat(_ info: WeChatInfo, generation: Int) {
+        guard generation == refreshGeneration else { return }
         // 保留已检测过的签名状态（refresh 不清空手动检测结果）
         var info = info
         info.signature = wechat.signature
@@ -641,23 +810,31 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    private func applyDiskInfo(homeFree: Int64?, targetFSType fs: String?, targetFree: Int64?) {
+    private func applyDiskInfo(homeFree: Int64?, probe: TargetProbeResult?, generation: Int) {
+        guard generation == refreshGeneration else { return }
         homeFreeSpace = homeFree
-        targetFSType = fs
-        targetFreeSpace = targetFree
+        targetFSType = probe?.fsType
+        targetFreeSpace = probe?.freeSpace
+        targetIsReadOnly = probe?.isReadOnly ?? false
+        targetIsRemoteOrCloud = probe?.isRemoteOrCloud ?? false
+        targetIsInsideContainer = probe?.isInsideContainer ?? false
+        targetIsInternalVolume = probe?.isInternalVolume ?? false
     }
 
-    private func applyItems(_ items: [ItemStatus], readable: Bool) {
+    private func applyItems(_ items: [ItemStatus], readable: Bool, generation: Int) {
+        guard generation == refreshGeneration else { return }
         self.items = items
         containerReadable = readable
     }
 
-    private func applySizes(_ sized: [ItemStatus]) {
+    private func applySizes(_ sized: [ItemStatus], generation: Int) {
+        guard generation == refreshGeneration else { return }
         items = sized
         sizesLoaded = true
     }
 
-    private func applyExternalDataSize(_ size: Int64?) {
+    private func applyExternalDataSize(_ size: Int64?, generation: Int) {
+        guard generation == refreshGeneration else { return }
         externalDataSize = size
     }
 
@@ -688,10 +865,21 @@ final class AppViewModel: ObservableObject {
 
     func refreshTargetInfo() {
         guard let base = targetBase else {
-            targetFSType = nil; targetFreeSpace = nil; return
+            targetFSType = nil
+            targetFreeSpace = nil
+            targetIsReadOnly = false
+            targetIsRemoteOrCloud = false
+            targetIsInsideContainer = false
+            targetIsInternalVolume = false
+            return
         }
-        targetFSType = DiskProbe.volumeFSType(path: base.path)
-        targetFreeSpace = DiskProbe.freeSpace(path: base.path)
+        let probe = Self.probeTarget(path: base.path, containerRoot: containerRoot)
+        targetFSType = probe.fsType
+        targetFreeSpace = probe.freeSpace
+        targetIsReadOnly = probe.isReadOnly
+        targetIsRemoteOrCloud = probe.isRemoteOrCloud
+        targetIsInsideContainer = probe.isInsideContainer
+        targetIsInternalVolume = probe.isInternalVolume
         externalDataSize = nil   // 目标变了，占用大小待下次 refresh 重新统计
     }
 
@@ -706,8 +894,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func chooseTarget() {
-        // 已迁移状态下「更改…」= 数据转移流程：先弹第一重确认，不直接弹位置选择框
-        guard migratedItems.isEmpty else {
+        // 已迁移或存在断链软链时点「更改…」= 数据转移/改指流程：先弹第一重确认，不直接弹位置选择框
+        guard symlinkedItems.isEmpty else {
             activeDialog = .relocateConfirm
             return
         }
@@ -749,7 +937,13 @@ final class AppViewModel: ObservableObject {
         migrationOutcome = nil
         refreshTargetInfo()
         log("已选择目标位置：\(url.path)")
-        if let fs = targetFSType {
+        if targetIsInsideContainer {
+            log("⚠️ 目标位置位于微信容器内部，无法使用")
+        } else if targetIsRemoteOrCloud {
+            log("⚠️ 目标位置为网络硬盘或云盘同步目录，不支持迁移")
+        } else if targetIsReadOnly {
+            log("⚠️ 目标位置为只读状态（\(targetFSType ?? "未知格式")），无法写入")
+        } else if let fs = targetFSType {
             log("目标卷格式：\(fs)，剩余：\(DiskProbe.formatBytes(targetFreeSpace ?? 0))")
         }
     }
@@ -782,19 +976,32 @@ final class AppViewModel: ObservableObject {
     /// 转移的新位置是否为非 APFS（第二重确认框附加强警示用）。
     var pendingRelocateNonAPFS: String? = nil
 
-    /// 转移模式下选完新位置：校验（相同位置/空间）后弹第二重确认；非 APFS 不禁止但记录警示。
+    /// 转移模式下选完新位置：校验（相同位置/容器内/网络云盘/只读/空间）后弹第二重确认；非 APFS 不禁止但记录警示。
     func applyRelocateSelection(_ url: URL) {
         guard let old = targetBase else { return }
         guard url.path != old.path else {
             notice = "新位置与当前位置相同，无需更改。"
             return
         }
+        let probe = Self.probeTarget(path: url.path, containerRoot: containerRoot)
+        if probe.isInsideContainer {
+            lastError = "新位置不能位于微信数据容器内部，请重新选择。"
+            return
+        }
+        if probe.isRemoteOrCloud {
+            lastError = "不支持转移到网络硬盘（NAS/SMB）或云盘同步目录（iCloud/OneDrive），请选择本地外置硬盘。"
+            return
+        }
+        if probe.isReadOnly {
+            lastError = "新位置为只读磁盘（\(probe.fsType ?? "未知格式")），无法写入数据。请更换可写硬盘或先在磁盘工具中格式化为 APFS。"
+            return
+        }
         if let need = externalDataSize, need > 0,
-           let free = DiskProbe.freeSpace(path: url.path), free < need {
+           let free = probe.freeSpace, free < need {
             lastError = "新位置空间不足：需要约 \(DiskProbe.formatBytes(need))，当前可用 \(DiskProbe.formatBytes(free))。"
             return
         }
-        if let fs = DiskProbe.volumeFSType(path: url.path), !DiskProbe.isAPFS(fsTypeName: fs) {
+        if let fs = probe.fsType, !DiskProbe.isAPFS(fsTypeName: fs) {
             pendingRelocateNonAPFS = fs
         } else {
             pendingRelocateNonAPFS = nil
@@ -818,7 +1025,7 @@ final class AppViewModel: ObservableObject {
             return
         }
         var present = 0, missing = 0
-        for item in migratedItems {
+        for item in symlinkedItems {
             let t = WeChatPaths.targetDirectory(base: url, subdir: item.subdir)
             if FileManager.default.fileExists(atPath: t.path) { present += 1 } else { missing += 1 }
         }
@@ -846,10 +1053,10 @@ final class AppViewModel: ObservableObject {
         refresh()
     }
 
-    /// 执行改指：新位置已有数据的项换软链指向；缺数据的项跳过（保持原指向）。
+    /// 执行改指：新位置已有数据的项换软链指向（支持修复断链软链）；缺数据的项跳过（保持原指向）。
     /// 全部改指成功才更新记录的目标位置；有跳过/失败则维持原记录，可补齐数据后重试（幂等）。
     func startRepoint() {
-        guard let newBase = pendingRelocateBase, targetBase != nil else { return }
+        guard let newBase = pendingRelocateBase else { return }
         clearPendingRepoint(keepBase: false)
         wechat.isRunning = isWeChatRunning()
         guard !wechat.isRunning else {
@@ -857,7 +1064,7 @@ final class AppViewModel: ObservableObject {
             log("❌ 改指被拒绝：微信正在运行")
             return
         }
-        let todo = migratedItems
+        let todo = symlinkedItems
         guard !todo.isEmpty else { return }
         isBusy = true
         busyKind = .repointing
@@ -959,52 +1166,70 @@ final class AppViewModel: ObservableObject {
         }
         let todo = migratedItems
         guard !todo.isEmpty else { return }
-        isBusy = true
-        busyKind = .relocating
-        progress = 0
-        let total = max(todo.reduce(Int64(0)) { $0 + $1.size }, 1)
-        log("开始转移 \(todo.count) 个目录（共 \(DiskProbe.formatBytes(total))）到 \(newBase.path) …")
-
-        // 轮询新位置已拷入的大小作为进度
-        let newRoot = WeChatPaths.targetRoot(forBase: newBase)
-        let poller = Task.detached { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard let self, await self.isBusy else { return }
-                let done = DiskProbe.directorySize(at: newRoot)
-                await MainActor.run { self.progress = min(Double(done) / Double(total), 0.99) }
-            }
-        }
+        let cancelFlag = beginCopyOperation(kind: .relocating)
+        let reportProgress = makeProgressReporter()
+        log("准备转移 \(todo.count) 个目录到 \(newBase.path) …")
 
         Task.detached { [weak self] in
-            var failed: String? = nil
+            var failed: (any Error)? = nil
             do {
-                for item in todo {
+                let itemSizes: [Int64] = todo.map { item in
+                    let resolved = Self.resolvingSymlink(item.source)
+                    return DiskProbe.directorySize(at: resolved)
+                }
+                let totalBytes = itemSizes.reduce(0, +)
+                await self?.updateProgress(copied: 0, total: totalBytes, currentItem: "")
+                await self?.log("开始转移 \(todo.count) 个目录（共 \(DiskProbe.formatBytes(totalBytes))）到 \(newBase.path) …")
+
+                try Migrator.checkSpace(totalBytes: totalBytes, targetPath: newBase.path)
+
+                var completedBytes: Int64 = 0
+                for (index, item) in todo.enumerated() {
+                    let baseOffset = completedBytes
                     let newTarget = WeChatPaths.targetDirectory(base: newBase, subdir: item.subdir)
-                    try Migrator.relocateItem(source: item.source, newTarget: newTarget)
+                    try Migrator.relocateItem(
+                        source: item.source,
+                        newTarget: newTarget,
+                        cancelFlag: cancelFlag,
+                        onProgress: { copiedInItem, fileName in
+                            reportProgress(baseOffset + copiedInItem, totalBytes, fileName)
+                        }
+                    )
+                    completedBytes += itemSizes[index]
+                    await self?.updateProgress(copied: completedBytes, total: totalBytes, currentItem: item.displayName)
                     await self?.log("✅ 已转移：\(item.displayName)")
                 }
+
                 // manifest 跟随数据移动（指纹不变，无需重算）
                 let fm = FileManager.default
                 let oldRoot = WeChatPaths.targetRoot(forBase: oldBase)
+                let newRoot = WeChatPaths.targetRoot(forBase: newBase)
                 let oldManifest = oldRoot.appendingPathComponent("manifest.json")
+                let newManifest = newRoot.appendingPathComponent("manifest.json")
                 if fm.fileExists(atPath: oldManifest.path) {
-                    try? fm.moveItem(at: oldManifest,
-                                     to: newRoot.appendingPathComponent("manifest.json"))
+                    try? fm.removeItem(at: newManifest)
+                    try? fm.moveItem(at: oldManifest, to: newManifest)
                 }
-                try? fm.removeItem(at: oldRoot)   // 已空则清理；非空（用户自放文件）保留
+                // 仅当旧目录已空时清理，非空（用户自放文件）保留
+                if let remaining = try? fm.contentsOfDirectory(atPath: oldRoot.path),
+                   remaining.filter({ !DirectoryCopier.shouldSkipEntry(named: $0) }).isEmpty {
+                    try? DirectoryCopier.removeItemResilient(at: oldRoot)
+                }
             } catch {
-                failed = error.localizedDescription
+                failed = error
             }
             await self?.relocateFinished(error: failed, newBase: newBase)
-            poller.cancel()
         }
     }
 
-    private func relocateFinished(error: String?, newBase: URL) {
-        isBusy = false
-        busyKind = nil
+    private func relocateFinished(error: (any Error)?, newBase: URL) {
+        endCopyOperation()
         if let error {
+            if case MigrationError.cancelled = error {
+                handleCancelledOperation(actionName: "转移", newBaseForRelocate: newBase)
+                return
+            }
+            let message = error.localizedDescription
             // 转移是逐项"先复制、校验后删旧"的：失败时逐项盘点实际位置，
             // 给用户准确的安抚信息（数据完整）与下一步（可重试续传）。
             let newRoot = WeChatPaths.targetRoot(forBase: newBase).path
@@ -1019,8 +1244,8 @@ final class AppViewModel: ObservableObject {
             } else {
                 detail = "微信数据仍保留在原位置，未受影响。请检查硬盘连接后重试。"
             }
-            migrationOutcome = .failed("\(error)\n\(detail)")
-            log("❌ 转移未完成：\(error)")
+            migrationOutcome = .failed("\(message)\n\(detail)")
+            log("❌ 转移未完成：\(message)")
             log("ℹ️ \(detail)")
             refresh()
             return
@@ -1084,11 +1309,12 @@ final class AppViewModel: ObservableObject {
         let provenComplete = manifest.map { m in
             items.allSatisfy { m.fingerprint(for: $0.subdir) != nil }
         } ?? false
+        let useManifestFingerprint = manifest?.fingerprintVersion == Fingerprint.currentVersion
         for item in items {
             let target = WeChatPaths.targetDirectory(base: base, subdir: item.subdir)
             guard let external = Fingerprint.compute(at: target) else { return .unknown }
             let reference: Fingerprint.Value
-            if let fromManifest = manifest?.fingerprint(for: item.subdir) {
+            if useManifestFingerprint, let fromManifest = manifest?.fingerprint(for: item.subdir) {
                 reference = fromManifest
             } else {
                 let backup = WeChatPaths.backupDirectory(for: item.source)
@@ -1112,7 +1338,7 @@ final class AppViewModel: ObservableObject {
             // 外置不一致：用户点的就是「还原外置」，直接使用外置数据，不弹新旧选择框
             pendingRestoreForceExternal = true
             if provenComplete {
-                restoreNote = "外置数据比内置备份新（迁移后有新聊天记录写入外置盘），本次将使用外置硬盘上的数据还原；内置备份会保留为安全网（确认无误后可手动清理），外置副本在还原成功后移除。"
+                restoreNote = "外置数据比内置备份新（迁移后有新聊天记录写入外置盘），本次将使用外置硬盘上的数据还原；内置备份与外置副本均会保留为安全网（确认无误后可手动清理）。"
                 log("外置数据有更新，按你的选择使用外置数据还原")
             } else {
                 // 无完整迁移清单：外置可能来自中断的迁移（残缺），警告但尊重用户选择
@@ -1195,7 +1421,6 @@ final class AppViewModel: ObservableObject {
 
     /// 微信运行中先退出（优雅 → 必要时强杀），成功后才执行后续操作。
     private func quitWeChatIfRunning(then operation: @escaping @MainActor () -> Void) {
-        // AppleScript quit 可能触发「自动化」权限弹窗，先激活 App。
         activateApp()
         wechat.isRunning = isWeChatRunning()
         guard wechat.isRunning else { operation(); return }
@@ -1215,7 +1440,7 @@ final class AppViewModel: ObservableObject {
             log("✅ 微信已退出")
             operation()
         } else {
-            lastError = "无法退出微信，请手动退出后重试。"
+            lastError = "无法退出微信，请手动退出（⌘Q）后重试。"
             log("❌ 退出微信失败")
         }
     }
@@ -1230,37 +1455,39 @@ final class AppViewModel: ObservableObject {
             return
         }
         let todo = localItems
-        isBusy = true
-        busyKind = .migrating
+        guard !todo.isEmpty else { return }
         migrationOutcome = nil
-        progress = 0
-        log("开始迁移 \(todo.count) 个目录，共 \(DiskProbe.formatBytes(totalLocalSize)) …")
-
-        let total = max(totalLocalSize, 1)
-        // 轮询也在后台做（目录大小枚举可能很慢），只把结果送回主线程。
-        let poller = Task.detached { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard let self, await self.isBusy else { return }
-                let done = todo.reduce(Int64(0)) { sum, item in
-                    let t = WeChatPaths.targetDirectory(base: base, subdir: item.subdir)
-                    if FileManager.default.fileExists(atPath: t.path) {
-                        return sum + min(DiskProbe.directorySize(at: t), item.size)
-                    }
-                    return sum + (itemState(at: item.source) == .migrated ? item.size : 0)
-                }
-                await self.setProgress(min(Double(done) / Double(total), 1))
-            }
-        }
+        let cancelFlag = beginCopyOperation(kind: .migrating)
+        let reportProgress = makeProgressReporter()
 
         Task.detached { [weak self] in
             var failed: (any Error)? = nil
             var manifestItems: [MigrationManifest.Item] = []
+            var actualTotalBytes: Int64 = 0
             do {
-                try Migrator.checkSpace(totalBytes: total, targetPath: base.path)
-                for item in todo {
+                // 在后台实时统计真实源目录大小（彻底修复 refresh 未完成时重试出现"共 0 KB"、进度条归零的问题）
+                let itemSizes: [Int64] = todo.map { DiskProbe.directorySize(at: $0.source) }
+                actualTotalBytes = itemSizes.reduce(0, +)
+                let totalForCallback = actualTotalBytes
+                await self?.updateProgress(copied: 0, total: actualTotalBytes, currentItem: "")
+                await self?.log("开始迁移 \(todo.count) 个目录，共 \(DiskProbe.formatBytes(actualTotalBytes)) …")
+
+                try Migrator.checkSpace(totalBytes: actualTotalBytes, targetPath: base.path)
+
+                var completedBytes: Int64 = 0
+                for (index, item) in todo.enumerated() {
+                    let baseOffset = completedBytes
                     let target = WeChatPaths.targetDirectory(base: base, subdir: item.subdir)
-                    try Migrator.migrateItem(source: item.source, target: target)
+                    try Migrator.migrateItem(
+                        source: item.source,
+                        target: target,
+                        cancelFlag: cancelFlag,
+                        onProgress: { copiedInItem, fileName in
+                            reportProgress(baseOffset + copiedInItem, totalForCallback, fileName)
+                        }
+                    )
+                    completedBytes += itemSizes[index]
+                    await self?.updateProgress(copied: completedBytes, total: actualTotalBytes, currentItem: item.displayName)
                     // 迁移时刻的指纹快照（stat 遍历，供还原时新旧判定）
                     if let fp = Fingerprint.compute(at: target) {
                         manifestItems.append(.init(subdir: item.subdir, fingerprint: fp))
@@ -1271,61 +1498,120 @@ final class AppViewModel: ObservableObject {
                 failed = error
             }
             if failed == nil {
-                // 全部成功后写清单；失败只记日志，不影响迁移结果
+                // 全部成功后合并写入清单（保留增量迁移前的历史记录）；失败只记日志，不影响迁移结果
                 do {
                     let version = Bundle.main.object(
                         forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-                    try Fingerprint.writeManifest(
-                        MigrationManifest(toolVersion: version, migratedAt: Date(),
-                                          items: manifestItems),
-                        base: base)
+                    let existing = Fingerprint.readManifest(base: base)
+                    let merged = Fingerprint.mergedManifest(
+                        existing: existing,
+                        newItems: manifestItems,
+                        toolVersion: version
+                    )
+                    try Fingerprint.writeManifest(merged, base: base)
                     await self?.log("已写入迁移清单（manifest.json）")
                 } catch {
                     await self?.log("⚠️ 写入迁移清单失败（不影响迁移）：\(error.localizedDescription)")
                 }
             }
-            await self?.migrationFinished(error: failed)
-            poller.cancel()
+            await self?.migrationFinished(
+                error: failed,
+                migratedCount: todo.count,
+                migratedBytes: actualTotalBytes
+            )
         }
     }
 
-    private func migrationFinished(error: (any Error)?) {
-        isBusy = false
-        busyKind = nil
+    private func migrationFinished(error: (any Error)?, migratedCount: Int, migratedBytes: Int64) {
+        endCopyOperation()
         progress = 1
         if let error {
+            if case MigrationError.cancelled = error {
+                handleCancelledOperation(actionName: "迁移")
+                return
+            }
             if case MigrationError.targetAlreadyExists(let path) = error {
-                // 目标已存在：可能来自上次迁移中断或重复迁移，
-                // 不直接判失败，弹确认框让用户选择删除旧数据后重新迁移。
-                // 一次性收集所有冲突项（而非只报第一个），避免逐项弹窗：
-                // 已迁移项（源位已是软链）的目标是本轮新建的，不算冲突。
-                if let base = targetBase {
-                    var all = [path]
-                    for item in localItems {
-                        let t = WeChatPaths.targetDirectory(base: base, subdir: item.subdir).path
-                        guard t != path, !all.contains(t) else { continue }
-                        let isSymlink = (try? FileManager.default
-                            .destinationOfSymbolicLink(atPath: item.source.path)) != nil
-                        if !isSymlink, FileManager.default.fileExists(atPath: t) {
-                            all.append(t)
-                        }
-                    }
-                    conflictingTargetPaths = all
-                } else {
-                    conflictingTargetPaths = [path]
-                }
-                activeDialog = .existingTarget
-                log("⚠️ 目标位置已有数据（\(conflictingTargetPaths.count) 项），可能来自上次迁移中断或重复迁移：\(conflictingTargetPaths.joined(separator: "、"))")
+                // 目标已存在：一次收集全部冲突项，并在后台核对完整性与大小后再弹窗，
+                // 防止用户把上次迁移中断留下的残缺目录误当作完整数据直接收养。
+                inspectAndPromptConflicts(initialPath: path)
+                return
             } else {
                 migrationOutcome = .failed(error.localizedDescription)
                 log("❌ 迁移失败：\(error.localizedDescription)")
             }
         } else {
-            migrationOutcome = .succeeded(items: localItems.count, bytes: totalLocalSize)
+            migrationOutcome = .succeeded(items: migratedCount, bytes: migratedBytes)
             log("全部迁移完成，正在重签名微信…")
+            pendingShowGuideAfterResign = true
             resignWeChat()
-            activeSheet = .guide
         }
+        refresh()
+    }
+
+    /// 收集全部目标冲突项，后台核对 manifest 完整性与两侧大小后再弹 `.existingTarget`。
+    private func inspectAndPromptConflicts(initialPath: String) {
+        guard let base = targetBase else {
+            conflictingTargetPaths = [initialPath]
+            conflictExternalSize = 0
+            conflictLocalSize = totalLocalSize
+            conflictHasCompleteManifest = false
+            activeDialog = .existingTarget
+            log("⚠️ 目标位置已有数据（1 项），可能来自上次迁移中断或重复迁移：\(initialPath)")
+            refresh()
+            return
+        }
+
+        var allPaths = [initialPath]
+        var conflictItems: [ItemStatus] = []
+        for item in localItems {
+            let t = WeChatPaths.targetDirectory(base: base, subdir: item.subdir).path
+            let isSymlink = (try? FileManager.default
+                .destinationOfSymbolicLink(atPath: item.source.path)) != nil
+            if !isSymlink, FileManager.default.fileExists(atPath: t) {
+                conflictItems.append(item)
+                if !allPaths.contains(t) {
+                    allPaths.append(t)
+                }
+            }
+        }
+
+        isBusy = true
+        busyKind = .inspectingConflict
+        Task.detached { [weak self] in
+            let manifest = Fingerprint.readManifest(base: base)
+            let hasCompleteManifest = manifest.map { m in
+                !conflictItems.isEmpty && conflictItems.allSatisfy { m.fingerprint(for: $0.subdir) != nil }
+            } ?? false
+            let extSize = allPaths.reduce(Int64(0)) { sum, p in
+                sum + DiskProbe.directorySize(at: URL(fileURLWithPath: p))
+            }
+            let locSize = conflictItems.reduce(Int64(0)) { sum, item in
+                sum + DiskProbe.directorySize(at: item.source)
+            }
+            await self?.finishConflictInspection(
+                paths: allPaths,
+                externalSize: extSize,
+                localSize: locSize,
+                hasCompleteManifest: hasCompleteManifest
+            )
+        }
+    }
+
+    private func finishConflictInspection(
+        paths: [String],
+        externalSize: Int64,
+        localSize: Int64,
+        hasCompleteManifest: Bool
+    ) {
+        isBusy = false
+        busyKind = nil
+        conflictingTargetPaths = paths
+        conflictExternalSize = externalSize
+        conflictLocalSize = localSize
+        conflictHasCompleteManifest = hasCompleteManifest
+        activeDialog = .existingTarget
+        let hint = isConflictExternalLikelyIncomplete ? "（疑似上次迁移中断残留）" : "（具备完整迁移清单）"
+        log("⚠️ 目标位置已有数据（\(paths.count) 项）\(hint)：本机约 \(DiskProbe.formatBytes(localSize))，外置约 \(DiskProbe.formatBytes(externalSize))；路径：\(paths.joined(separator: "、"))")
         refresh()
     }
 
@@ -1354,7 +1640,7 @@ final class AppViewModel: ObservableObject {
         Task.detached { [weak self] in
             do {
                 for path in paths {
-                    try FileManager.default.removeItem(atPath: path)
+                    try DirectoryCopier.removeItemResilient(at: URL(fileURLWithPath: path))
                 }
                 await self?.log("✅ 已删除旧数据，重新迁移…")
                 await self?.startMigration()
@@ -1386,7 +1672,6 @@ final class AppViewModel: ObservableObject {
         let adopted = localItems.filter {
             paths.contains(WeChatPaths.targetDirectory(base: base, subdir: $0.subdir).path)
         }
-        let adoptedBytes = adopted.reduce(Int64(0)) { $0 + $1.size }
         conflictingTargetPaths = []
         activeDialog = nil
         isBusy = true
@@ -1395,9 +1680,11 @@ final class AppViewModel: ObservableObject {
         log("直接使用外置已有数据（\(adopted.count) 项），本地数据转为备份 …")
         Task.detached { [weak self] in
             var failed: String? = nil
+            var adoptedBytes: Int64 = 0
             do {
                 for item in adopted {
                     let target = WeChatPaths.targetDirectory(base: base, subdir: item.subdir)
+                    adoptedBytes += DiskProbe.directorySize(at: target)
                     try Migrator.adoptExternalItem(source: item.source, target: target)
                     await self?.log("✅ 已链接外置数据：\(item.displayName)")
                 }
@@ -1431,8 +1718,8 @@ final class AppViewModel: ObservableObject {
             progress = 1
             migrationOutcome = .succeeded(items: adoptedCount, bytes: adoptedBytes)
             log("全部数据已链接外置副本，正在重签名微信…")
+            pendingShowGuideAfterResign = true
             resignWeChat()
-            activeSheet = .guide
             refresh()
         } else {
             // 剩余项继续正常迁移
@@ -1451,42 +1738,75 @@ final class AppViewModel: ObservableObject {
             return
         }
         let todo = migratedItems
-        isBusy = true
-        busyKind = .restoring
+        guard !todo.isEmpty else { return }
         migrationOutcome = nil
-        progress = 0
+        let cancelFlag = beginCopyOperation(kind: .restoring)
+        let reportProgress = makeProgressReporter()
+        let containerPath = containerRoot.path
         log("开始还原 \(todo.count) 个目录 …")
         Task.detached { [weak self] in
-            var failed: String? = nil
+            var failed: (any Error)? = nil
             do {
-                for item in todo {
+                // 仅对无本地 _backup、需要从外置盘拷回的项计算空间与进度
+                let fm = FileManager.default
+                let copySizes: [Int64] = todo.map { item in
+                    let backup = Migrator.backupURL(for: item.source)
+                    if fm.fileExists(atPath: backup.path) { return 0 }
                     let target = WeChatPaths.targetDirectory(base: base, subdir: item.subdir)
-                    try Migrator.restoreItem(source: item.source, target: target)
+                    return DiskProbe.directorySize(at: target)
+                }
+                let totalCopyBytes = copySizes.reduce(0, +)
+                if totalCopyBytes > 0 {
+                    await self?.updateProgress(copied: 0, total: totalCopyBytes, currentItem: "")
+                    await self?.log("需要从外置盘拷回约 \(DiskProbe.formatBytes(totalCopyBytes))，正在校验内置盘剩余空间…")
+                    try Migrator.checkSpace(totalBytes: totalCopyBytes, targetPath: containerPath)
+                }
+
+                var completedBytes: Int64 = 0
+                for (index, item) in todo.enumerated() {
+                    let baseOffset = completedBytes
+                    let target = WeChatPaths.targetDirectory(base: base, subdir: item.subdir)
+                    try Migrator.restoreItem(
+                        source: item.source,
+                        target: target,
+                        cancelFlag: cancelFlag,
+                        onProgress: { copiedInItem, fileName in
+                            guard totalCopyBytes > 0 else { return }
+                            reportProgress(baseOffset + copiedInItem, totalCopyBytes, fileName)
+                        }
+                    )
+                    completedBytes += copySizes[index]
+                    if totalCopyBytes > 0 {
+                        await self?.updateProgress(copied: completedBytes, total: totalCopyBytes, currentItem: item.displayName)
+                    }
                     await self?.log("✅ 已还原：\(item.displayName)")
                 }
             } catch {
-                failed = error.localizedDescription
+                failed = error
             }
             await self?.restoreFinished(error: failed)
         }
     }
 
-    private func restoreFinished(error: String?) {
-        isBusy = false
-        busyKind = nil
+    private func restoreFinished(error: (any Error)?) {
+        endCopyOperation()
         progress = 1
         if let error {
-            lastError = error
-            log("❌ 还原失败：\(error)")
+            if case MigrationError.cancelled = error {
+                handleCancelledOperation(actionName: "还原")
+                return
+            }
+            lastError = error.localizedDescription
+            log("❌ 还原失败：\(error.localizedDescription)")
         } else {
-            log("全部还原完成，正在重签名微信…")
+            log("全部还原完成（外置副本保留未删，确认正常后可手动清理），正在重签名微信…")
             resignWeChat()
         }
         refresh()
     }
 
     /// 强制从外置盘还原（新旧判定不一致、用户选「使用外置数据还原」）：
-    /// 忽略本地备份，逐项从外置拷回；旧 _backup 保留并打安全网标记（备份只能人工删除）。
+    /// 忽略本地备份，逐项从外置拷回；旧 _backup 保留并打安全网标记，外置副本也保留（均只能人工清理）。
     func startRestoreFromExternal() {
         guard let base = targetBase else { return }
         // 兜底：确认框打开期间微信又被启动，拒绝还原。
@@ -1497,20 +1817,42 @@ final class AppViewModel: ObservableObject {
             return
         }
         let todo = migratedItems
-        isBusy = true
-        busyKind = .restoring
+        guard !todo.isEmpty else { return }
         migrationOutcome = nil
-        log("开始从外置硬盘还原 \(todo.count) 个目录（忽略本地备份）…")
+        let cancelFlag = beginCopyOperation(kind: .restoring)
+        let reportProgress = makeProgressReporter()
+        let containerPath = containerRoot.path
+        log("开始从外置硬盘还原 \(todo.count) 个目录（保留本地备份与外置副本作为安全网）…")
         Task.detached { [weak self] in
-            var failed: String? = nil
+            var failed: (any Error)? = nil
             do {
-                for item in todo {
+                let itemSizes: [Int64] = todo.map { item in
                     let target = WeChatPaths.targetDirectory(base: base, subdir: item.subdir)
-                    try Migrator.restoreItemFromExternal(source: item.source, target: target)
+                    return DiskProbe.directorySize(at: target)
+                }
+                let totalBytes = itemSizes.reduce(0, +)
+                await self?.updateProgress(copied: 0, total: totalBytes, currentItem: "")
+                await self?.log("将从外置盘拷回共 \(DiskProbe.formatBytes(totalBytes))，正在校验内置盘空间…")
+                try Migrator.checkSpace(totalBytes: totalBytes, targetPath: containerPath)
+
+                var completedBytes: Int64 = 0
+                for (index, item) in todo.enumerated() {
+                    let baseOffset = completedBytes
+                    let target = WeChatPaths.targetDirectory(base: base, subdir: item.subdir)
+                    try Migrator.restoreItemFromExternal(
+                        source: item.source,
+                        target: target,
+                        cancelFlag: cancelFlag,
+                        onProgress: { copiedInItem, fileName in
+                            reportProgress(baseOffset + copiedInItem, totalBytes, fileName)
+                        }
+                    )
+                    completedBytes += itemSizes[index]
+                    await self?.updateProgress(copied: completedBytes, total: totalBytes, currentItem: item.displayName)
                     await self?.log("✅ 已从外置还原：\(item.displayName)")
                 }
             } catch {
-                failed = error.localizedDescription
+                failed = error
             }
             await self?.restoreFinished(error: failed)
         }
@@ -1617,35 +1959,80 @@ final class AppViewModel: ObservableObject {
         }
         let todo = localItems
         guard !todo.isEmpty else { return }
-        isBusy = true
-        busyKind = .overwriting
         migrationOutcome = nil
+        let cancelFlag = beginCopyOperation(kind: .overwriting)
+        let reportProgress = makeProgressReporter()
+        let containerPath = containerRoot.path
         log("开始用外置数据覆盖内置 \(todo.count) 个目录 …")
         Task.detached { [weak self] in
-            var failed: String? = nil
+            var failed: (any Error)? = nil
             do {
-                for item in todo {
+                let itemSizes: [Int64] = todo.map { item in
                     let target = WeChatPaths.targetDirectory(base: base, subdir: item.subdir)
-                    try Migrator.overwriteLocalWithExternal(source: item.source, target: target)
+                    return DiskProbe.directorySize(at: target)
+                }
+                let totalBytes = itemSizes.reduce(0, +)
+                await self?.updateProgress(copied: 0, total: totalBytes, currentItem: "")
+                try Migrator.checkSpace(totalBytes: totalBytes, targetPath: containerPath)
+
+                var completedBytes: Int64 = 0
+                for (index, item) in todo.enumerated() {
+                    let baseOffset = completedBytes
+                    let target = WeChatPaths.targetDirectory(base: base, subdir: item.subdir)
+                    try Migrator.overwriteLocalWithExternal(
+                        source: item.source,
+                        target: target,
+                        cancelFlag: cancelFlag,
+                        onProgress: { copiedInItem, fileName in
+                            reportProgress(baseOffset + copiedInItem, totalBytes, fileName)
+                        }
+                    )
+                    completedBytes += itemSizes[index]
+                    await self?.updateProgress(copied: completedBytes, total: totalBytes, currentItem: item.displayName)
                     await self?.log("✅ 已覆盖：\(item.displayName)（原内置数据已保留为 _backup）")
                 }
             } catch {
-                failed = error.localizedDescription
+                failed = error
             }
             await self?.overwriteFinished(error: failed)
         }
     }
 
-    private func overwriteFinished(error: String?) {
-        isBusy = false
-        busyKind = nil
+    private func overwriteFinished(error: (any Error)?) {
+        endCopyOperation()
+        progress = 1
         if let error {
-            lastError = error
-            log("❌ 覆盖失败：\(error)")
+            if case MigrationError.cancelled = error {
+                handleCancelledOperation(actionName: "覆盖")
+                return
+            }
+            lastError = error.localizedDescription
+            log("❌ 覆盖失败：\(error.localizedDescription)")
         } else {
             log("覆盖完成。原内置数据已保留为 _backup，确认无误后可用「清理备份…」释放空间。正在重签名微信…")
             resignWeChat()
         }
+        refresh()
+    }
+
+    private func handleCancelledOperation(actionName: String, newBaseForRelocate: URL? = nil) {
+        progress = 0
+        progressCopiedBytes = 0
+        progressTotalBytes = 0
+        var msg = "已取消\(actionName)，临时文件已清理，原有数据完好未受影响。"
+        if let newBase = newBaseForRelocate {
+            let newRoot = WeChatPaths.targetRoot(forBase: newBase).path
+            let movedCount = items.filter { item in
+                guard let dest = try? FileManager.default
+                    .destinationOfSymbolicLink(atPath: item.source.path) else { return false }
+                return dest.hasPrefix(newRoot)
+            }.count
+            if movedCount > 0 {
+                msg = "已取消转移（此前已完成 \(movedCount) 项已保留在新位置，其余仍在原位置，数据完整）。下次重新执行「更改…」可续传。"
+            }
+        }
+        log("ℹ️ \(msg)")
+        notice = msg
         refresh()
     }
 
@@ -1655,6 +2042,7 @@ final class AppViewModel: ObservableObject {
         guard !isResigning else { return }
         activateApp()
         guard isAppBundleWritable() else {
+            pendingShowGuideAfterResign = false
             resignGuideReason = .notWritable
             activeSheet = .appManagementGuide
             log("⚠️ \(CodeSigner.wechatAppPath) 当前用户不可写，请按指引在终端执行 sudo 命令")
@@ -1671,12 +2059,17 @@ final class AppViewModel: ObservableObject {
 
     private func resignFinished(result: CodeSigner.ResignResult) {
         isResigning = false
+        let shouldShowGuide = pendingShowGuideAfterResign
+        pendingShowGuideAfterResign = false
         switch result {
         case .success:
             if let v = wechat.version {
                 defaults.set(v, forKey: DefaultsKey.lastSignedVersion)
             }
             log("✅ 微信重签名完成，正在复核签名…")
+            if shouldShowGuide, activeSheet == nil {
+                activeSheet = .guide
+            }
             refresh()
             // 签名后自动复核，结果回日志。
             let verifier = signatureVerifier
@@ -1817,7 +2210,7 @@ final class AppViewModel: ObservableObject {
         Task.detached { [weak self] in
             var failed: String? = nil
             do {
-                try FileManager.default.removeItem(at: root)
+                try DirectoryCopier.removeItemResilient(at: root)
             } catch {
                 failed = error.localizedDescription
             }
@@ -1894,10 +2287,6 @@ final class AppViewModel: ObservableObject {
     /// 成功横幅「完成」：清除结果横幅，回到常规状态。
     func dismissOutcome() {
         migrationOutcome = nil
-    }
-
-    private func setProgress(_ value: Double) {
-        progress = value
     }
 
     func log(_ message: String) {

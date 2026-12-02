@@ -55,15 +55,23 @@ struct ContentView: View {
             Text(vm.repointChoiceMessage)
         }
         .confirmationDialog(
-            "目标位置已有数据",
+            vm.isConflictExternalLikelyIncomplete ? "目标位置存在疑似残缺数据" : "目标位置已有数据",
             isPresented: existingTargetPresented,
             titleVisibility: .visible
         ) {
-            Button("直接使用外置数据（本地数据转为备份）") { vm.adoptExistingTargetsAndMigrate() }
-            Button("删除旧数据并重新迁移", role: .destructive) { vm.removeConflictingTargetAndMigrate() }
-            Button("取消", role: .cancel) {}
+            if vm.isConflictExternalLikelyIncomplete {
+                Button("删除残留数据并重新迁移（推荐）") { vm.removeConflictingTargetAndMigrate() }
+                Button("仍直接使用外置数据（可能丢失记录，本地转为备份）", role: .destructive) {
+                    vm.adoptExistingTargetsAndMigrate()
+                }
+                Button("取消", role: .cancel) {}
+            } else {
+                Button("直接使用外置数据（本地数据转为备份）") { vm.adoptExistingTargetsAndMigrate() }
+                Button("删除旧数据并重新迁移", role: .destructive) { vm.removeConflictingTargetAndMigrate() }
+                Button("取消", role: .cancel) {}
+            }
         } message: {
-            Text("以下 \(vm.conflictingTargetPaths.count) 个位置已存在数据，可能来自上次迁移中断或重复迁移：\n\(vm.conflictingTargetPaths.joined(separator: "\n"))\n\n可直接使用外置已有数据（本地数据备份为 _backup，无需拷贝），或删除旧数据后重新迁移（删除不可恢复）。")
+            Text(vm.existingTargetMessage)
         }
         .confirmationDialog(
             "外置数据与内置备份一致",
@@ -263,7 +271,7 @@ struct ContentView: View {
             return Alert(
                 title: Text("还原外置存储数据到 Mac？"),
                 message: Text((vm.restoreNote.map { $0 + "\n\n" } ?? "")
-                    + "来源：外置硬盘上的 WeChatData → 目标：Mac 内置盘原位置。如微信正在运行，将先自动退出。"),
+                    + "来源：外置硬盘上的 WeChatData → 目标：Mac 内置盘原位置。外置盘上的副本会保留（安全设计），确认微信正常后可手动「清理外置数据…」。如微信正在运行，将先自动退出。"),
                 primaryButton: .destructive(Text("确认还原")) { vm.confirmRestore() },
                 secondaryButton: .cancel())
         case .restoreSameChoice, .restoreNewerChoice, .restoreUncertainChoice:

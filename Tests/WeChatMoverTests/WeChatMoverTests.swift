@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Darwin
 @testable import WeChatMover
 
 /// 所有用例只操作临时目录 fixture，绝不触碰真实微信数据。
@@ -208,12 +209,12 @@ private func makeIsolatedDefaults() -> (defaults: UserDefaults, cleanup: () -> V
         let target = WeChatPaths.targetDirectory(base: base, subdir: "Documents/app_data")
         try Migrator.migrateItem(source: source, target: target)
 
-        // 用户已删本地备份 → 走外置盘拷回路径，完成后删外置盘副本
+        // 用户已删本地备份 → 走外置盘拷回路径，完成后保留外置盘副本（安全设计，确认正常后手动清理）
         try FileManager.default.removeItem(at: WeChatPaths.backupDirectory(for: source))
         try Migrator.restoreItem(source: source, target: target)
         #expect(itemState(at: source) == .local)
         #expect(DiskProbe.directorySize(at: source) == 256)
-        #expect(!FileManager.default.fileExists(atPath: target.path))
+        #expect(FileManager.default.fileExists(atPath: target.path))
     }
 }
 
@@ -2056,8 +2057,8 @@ private func writeManifestFor(base: URL, subdir: String, target: URL) throws {
         try Migrator.restoreItemFromExternal(source: source, target: target)
         #expect(itemState(at: source) == .local)
         #expect(DiskProbe.directorySize(at: source) == 192)   // 含新数据
-        #expect(!FileManager.default.fileExists(atPath: target.path))  // 外置副本已删
-        // 备份绝不自动删除：保留并打「覆盖安全网」标记（避免被误判为迁移中断残留）
+        // 安全设计：外置副本与本地 _backup 均绝不静默删除，确认正常后由用户手动清理
+        #expect(FileManager.default.fileExists(atPath: target.path))
         #expect(FileManager.default.fileExists(atPath: backup.path))
         #expect(Migrator.isOverwriteBackup(backup))
         #expect(itemState(at: source) == .local)   // 带标记 → 不算中断残留
@@ -2236,4 +2237,467 @@ private func makeOverwriteFixture(
                                    source: source2, state: .migrated,
                                    size: 0, hasBackup: false, backupSize: 0)]
     #expect(!vmMigrated.canOverwriteLocalWithExternal)
+}
+
+
+// MARK: - 评论区反馈专项回归测试（全部基于临时目录模拟，不碰真实微信数据）
+
+/// 场景 1：源目录含 .DS_Store / ._AppleDouble，且目标子目录在拷贝前已有 Finder 产生的 .DS_Store，
+/// 抗异常拷贝器应直接跳过杂项文件，绝不报「因为已经存在同名项目」中断迁移。
+@Test func copyIgnoresDSStoreAndAppleDouble() throws {
+    try withTempDir { root in
+        let source = try makeDataDir(root: root, "container/Documents/xwechat_files/video", fileSizes: [256, 512])
+        let rootSource = root.appendingPathComponent("container/Documents/xwechat_files")
+        try Data([0, 0, 1]).write(to: source.appendingPathComponent(".DS_Store"))
+        try Data([0, 0, 2]).write(to: source.appendingPathComponent("._file0.bin"))
+
+        let base = root.appendingPathComponent("external", isDirectory: true)
+        let target = WeChatPaths.targetDirectory(base: base, subdir: "Documents/xwechat_files")
+        try Migrator.migrateItem(source: rootSource, target: target)
+
+        #expect(itemState(at: rootSource) == .migrated)
+        #expect(DiskProbe.directoryStats(at: target) == DiskProbe.DirectoryStats(fileCount: 2, totalBytes: 768))
+        #expect(!FileManager.default.fileExists(atPath: target.appendingPathComponent("video/.DS_Store").path))
+        #expect(!FileManager.default.fileExists(atPath: target.appendingPathComponent("video/._file0.bin").path))
+    }
+}
+
+/// 场景 2：微信附件目录（如 E440.../附件.zip 或 opendata）权限为 0o555 只读目录、文件 0o444 只读，
+/// 传统 FileManager.copyItem 会先给目标目录设 0o555 再拷子文件从而报 EACCES；
+/// 新拷贝器与抗只读删除应全程畅通无阻且指纹一致。
+@Test func migrateReadOnlyDirectoryAndResilientDelete() throws {
+    try withTempDir { root in
+        let source = root.appendingPathComponent("container/Documents/xwechat_files", isDirectory: true)
+        let attachDir = source.appendingPathComponent("wxid_sim/msg/file/E4404000001004970005001-V2", isDirectory: true)
+        let openDataDir = source.appendingPathComponent("wxid_sim/opendata", isDirectory: true)
+        try FileManager.default.createDirectory(at: attachDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: openDataDir, withIntermediateDirectories: true)
+
+        let zipFile = attachDir.appendingPathComponent("附件.zip")
+        let videoFile = openDataDir.appendingPathComponent("clip.mp4")
+        try Data(repeating: 0xAB, count: 4096).write(to: zipFile)
+        try Data(repeating: 0xCD, count: 8192).write(to: videoFile)
+
+        // 将文件设为只读 0o444、目录设为只读 0o555（复现真实权限报错）
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: zipFile.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: videoFile.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: attachDir.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: openDataDir.path)
+
+        defer {
+            // 兜底恢复权限，保证 withTempDir 清理顺利
+            try? DirectoryCopier.removeItemResilient(at: root)
+        }
+
+        let fpBefore = Fingerprint.compute(at: source)
+        let base = root.appendingPathComponent("external", isDirectory: true)
+        let target = WeChatPaths.targetDirectory(base: base, subdir: "Documents/xwechat_files")
+
+        try Migrator.migrateItem(source: source, target: target)
+        #expect(itemState(at: source) == .migrated)
+        #expect(Fingerprint.compute(at: target) == fpBefore)
+
+        // 验证拷贝后的目标附件和视频均具备所有者读写权限（微信播放视频/管理文件不会受阻）
+        let copiedVideo = target.appendingPathComponent("wxid_sim/opendata/clip.mp4")
+        #expect(FileManager.default.isReadableFile(atPath: copiedVideo.path))
+        #expect(FileManager.default.isWritableFile(atPath: copiedVideo.path))
+
+        // 验证清理含 0o555 只读目录的本地备份也能顺利删除
+        let freed = try Migrator.deleteBackup(source: source)
+        #expect(freed == 12288)
+        #expect(!FileManager.default.fileExists(atPath: WeChatPaths.backupDirectory(for: source).path))
+    }
+}
+
+/// 场景 3：源目录含瞬态 Unix domain socket（微信运行残留），拷贝器应自动跳过不报错。
+@Test func copySkipsUnixDomainSocket() throws {
+    try withTempDir { root in
+        let source = try makeDataDir(root: root, "container/Documents/app_data", fileSizes: [512])
+        // 用简短路径创建真实 AF_UNIX socket（sun_path 长度限制 104 字节）
+        let shortSockDir = URL(fileURLWithPath: "/tmp/wcm_sock_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: shortSockDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: shortSockDir) }
+        try Data(repeating: 5, count: 256).write(to: shortSockDir.appendingPathComponent("normal.bin"))
+
+        let sockPath = shortSockDir.appendingPathComponent("ipc.sock").path
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(fd >= 0)
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            sockPath.withCString { cstr in
+                _ = memcpy(raw.baseAddress!, cstr, min(strlen(cstr) + 1, raw.count))
+            }
+        }
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindResult == 0)
+
+        let target = root.appendingPathComponent("external/WeChatData/app_data")
+        try Migrator.migrateItem(source: shortSockDir, target: target)
+        #expect(itemState(at: shortSockDir) == .migrated)
+        #expect(DiskProbe.directoryStats(at: target) == DiskProbe.DirectoryStats(fileCount: 1, totalBytes: 256))
+        #expect(!FileManager.default.fileExists(atPath: target.appendingPathComponent("ipc.sock").path))
+        _ = source
+    }
+}
+
+/// 场景 4：中途取消迁移 / 还原 / 覆盖 — 应立即中止、清理临时目录且原数据零损伤。
+@Test func cancelMigrationAndRestoreLeavesDataIntact() throws {
+    try withTempDir { root in
+        // 构造约 6 MiB 假数据以触发多次分块回调
+        let source = root.appendingPathComponent("container/Documents/xwechat_files", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let chunk = Data(repeating: 0x33, count: 2 * 1024 * 1024)
+        for i in 0..<3 {
+            try chunk.write(to: source.appendingPathComponent("big\(i).bin"))
+        }
+
+        let base = root.appendingPathComponent("external", isDirectory: true)
+        let target = WeChatPaths.targetDirectory(base: base, subdir: "Documents/xwechat_files")
+
+        // 1) 迁移中途取消
+        let cancelFlag1 = CancellationFlag()
+        #expect {
+            try Migrator.migrateItem(source: source, target: target, cancelFlag: cancelFlag1) { copied, _ in
+                if copied > 0 { cancelFlag1.cancel() }
+            }
+        } throws: { error in
+            (error as? MigrationError) == .cancelled
+        }
+        #expect(itemState(at: source) == .local)
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+        #expect(!FileManager.default.fileExists(atPath: WeChatPaths.backupDirectory(for: source).path))
+
+        // 2) 正常迁移完成后，模拟从外置还原中途取消：原软链应丝毫未动、暂存目录已清
+        try Migrator.migrateItem(source: source, target: target)
+        let cancelFlag2 = CancellationFlag()
+        #expect {
+            try Migrator.restoreItemFromExternal(source: source, target: target, cancelFlag: cancelFlag2) { copied, _ in
+                if copied > 0 { cancelFlag2.cancel() }
+            }
+        } throws: { error in
+            (error as? MigrationError) == .cancelled
+        }
+        #expect(itemState(at: source) == .migrated)
+        let staging = source.deletingLastPathComponent().appendingPathComponent("xwechat_files_restoring")
+        #expect(!FileManager.default.fileExists(atPath: staging.path))
+    }
+}
+
+/// 场景 5：修复「重试迁移时日志显示共 0 KB、进度条归零不动」的 Bug（refresh 尚未统计完大小时直接启动迁移）。
+@MainActor @Test func migrationComputesRealSizeWhenItemsHaveZeroSize() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("WeChatMoverTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let source = try makeDataDir(root: root, "container/Documents/xwechat_files", fileSizes: [4096, 8192])
+    let base = root.appendingPathComponent("external", isDirectory: true)
+    try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+    let vm = AppViewModel()
+    vm.isWeChatRunning = { false }
+    vm.isAppBundleWritable = { true }
+    vm.resignRunner = { completion in completion(.success) }
+    vm.signatureVerifier = { .adhoc }
+    vm.containerRoot = root.appendingPathComponent("container", isDirectory: true)
+    vm.targetBase = base
+    // 故意模拟 refresh 未完成：size == 0 且 sizesLoaded == false
+    vm.sizesLoaded = false
+    vm.items = [ItemStatus(subdir: "Documents/xwechat_files", source: source,
+                           state: .local, size: 0, hasBackup: false, backupSize: 0)]
+
+    vm.startMigration()
+    #expect(await waitUntil { !vm.isBusy && itemState(at: source) == .migrated })
+    #expect(vm.progressTotalBytes == 12288)
+    #expect(vm.migrationOutcome == .succeeded(items: 1, bytes: 12288))
+    #expect(!vm.logs.contains { $0.contains("共 0 KB") || $0.contains("共 Zero KB") })
+}
+
+/// 场景 6：目标冲突完整性核查 — 区分「上次中断留下的残缺目录」与「完整迁移目录」，防止用户误选收养残缺数据。
+@MainActor @Test func conflictInspectionDistinguishesIncompleteAndComplete() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("WeChatMoverTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // 1) 本机 1024 字节，外置仅 256 字节且无 manifest（典型中断残缺）
+    let source = try makeDataDir(root: root, "container/Documents/xwechat_files", fileSizes: [512, 512])
+    let base = root.appendingPathComponent("external", isDirectory: true)
+    _ = try makeDataDir(root: root, "external/WeChatData/xwechat_files", fileSizes: [256])
+
+    let vm = AppViewModel()
+    vm.isWeChatRunning = { false }
+    vm.containerRoot = root.appendingPathComponent("container", isDirectory: true)
+    vm.targetBase = base
+    vm.items = [ItemStatus(subdir: "Documents/xwechat_files", source: source,
+                           state: .local, size: 1024, hasBackup: false, backupSize: 0)]
+
+    vm.startMigration()
+    #expect(await waitUntil { vm.showExistingTargetConfirm })
+    #expect(vm.isConflictExternalLikelyIncomplete)
+    #expect(vm.conflictLocalSize == 1024)
+    #expect(vm.conflictExternalSize == 256)
+    #expect(vm.existingTargetMessage.contains("残缺"))
+
+    // 2) 补齐外置数据并写入完整 manifest → 判定为完整，不再标记为疑似残缺
+    let target = WeChatPaths.targetDirectory(base: base, subdir: "Documents/xwechat_files")
+    try Data(repeating: 9, count: 1024).write(to: target.appendingPathComponent("full.bin"))
+    try writeManifestFor(base: base, subdir: "Documents/xwechat_files", target: target)
+    vm.activeDialog = nil
+    vm.startMigration()
+    #expect(await waitUntil { vm.showExistingTargetConfirm })
+    #expect(!vm.isConflictExternalLikelyIncomplete)
+    #expect(vm.conflictHasCompleteManifest)
+}
+
+/// 场景 7：增量（更新）迁移时 manifest 合并写入，不丢失先前已迁移项的指纹。
+@Test func manifestMergePreservesPreviousItems() throws {
+    try withTempDir { root in
+        let base = root.appendingPathComponent("external", isDirectory: true)
+        let dir1 = try makeDataDir(root: root, "external/WeChatData/xwechat_files", fileSizes: [100])
+        let dir2 = try makeDataDir(root: root, "external/WeChatData/app_data", fileSizes: [200])
+        let fp1 = Fingerprint.compute(at: dir1)!
+        let fp2 = Fingerprint.compute(at: dir2)!
+
+        let m1 = Fingerprint.mergedManifest(
+            existing: nil,
+            newItems: [.init(subdir: "Documents/xwechat_files", fingerprint: fp1)],
+            toolVersion: "1.0"
+        )
+        try Fingerprint.writeManifest(m1, base: base)
+
+        let m2 = Fingerprint.mergedManifest(
+            existing: Fingerprint.readManifest(base: base),
+            newItems: [.init(subdir: "Documents/app_data", fingerprint: fp2)],
+            toolVersion: "1.0"
+        )
+        try Fingerprint.writeManifest(m2, base: base)
+
+        let read = Fingerprint.readManifest(base: base)
+        #expect(read?.fingerprint(for: "Documents/xwechat_files") == fp1)
+        #expect(read?.fingerprint(for: "Documents/app_data") == fp2)
+    }
+}
+
+/// 场景 8：只读卷（NTFS）、网络盘（NAS/SMB）、云盘目录（iCloud/OneDrive）与容器内目录拦截检测。
+@MainActor @Test func destinationValidationGuards() {
+    // 纯逻辑检测
+    #expect(DiskProbe.isNetworkFSType("smbfs"))
+    #expect(DiskProbe.isNetworkFSType("afpfs"))
+    #expect(DiskProbe.isNetworkFSType("nfs"))
+    #expect(DiskProbe.isNetworkFSType("webdav"))
+    #expect(!DiskProbe.isNetworkFSType("apfs"))
+    #expect(!DiskProbe.isNetworkFSType("exfat"))
+
+    #expect(DiskProbe.isCloudSyncPath("/Users/test/Library/Mobile Documents/com~apple~CloudDocs/WeChat"))
+    #expect(DiskProbe.isCloudSyncPath("/Users/test/Library/CloudStorage/OneDrive-Personal/WeChat"))
+    #expect(!DiskProbe.isCloudSyncPath("/Volumes/ExternalSSD/WeChat"))
+
+    let container = URL(fileURLWithPath: "/tmp/fake/com.tencent.xinWeChat/Data", isDirectory: true)
+    #expect(DiskProbe.isPathInside("/tmp/fake/com.tencent.xinWeChat/Data/Documents", directory: container))
+    #expect(!DiskProbe.isPathInside("/Volumes/ExternalSSD/WeChat", directory: container))
+
+    // ViewModel 阻塞态：只读 NTFS
+    let ro = makePresentationVM()
+    ro.targetFSType = "ntfs"
+    ro.targetIsReadOnly = true
+    #expect(!ro.canMigrate)
+    #expect(ro.appStatus == .blocked(.destinationReadOnly(fsType: "ntfs")))
+    #expect(ro.banner.title.contains("NTFS"))
+    #expect(ro.banner.message.contains("APFS"))
+
+    // ViewModel 阻塞态：网络盘 / 云盘
+    let remote = makePresentationVM()
+    remote.targetIsRemoteOrCloud = true
+    #expect(!remote.canMigrate)
+    #expect(remote.appStatus == .blocked(.destinationUnsupportedRemote))
+    #expect(remote.banner.title.contains("网络硬盘"))
+
+    // ViewModel 阻塞态：容器内目录
+    let inside = makePresentationVM()
+    inside.targetIsInsideContainer = true
+    #expect(!inside.canMigrate)
+    #expect(inside.appStatus == .blocked(.destinationInsideContainer))
+}
+
+/// 场景 9：断链软链（例如外置盘改名挂载）可通过「更改… → 不转移 → 直接改指」一键修复。
+@MainActor @Test func repointRepairsBrokenSymlink() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("WeChatMoverTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let (defaults, cleanup) = makeIsolatedDefaults()
+    defer {
+        try? FileManager.default.removeItem(at: root)
+        cleanup()
+    }
+
+    // 模拟软链指向已消失的旧卷名
+    let source = root.appendingPathComponent("container/Documents/xwechat_files")
+    try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let vanished = root.appendingPathComponent("OldDisk/WeChatData/xwechat_files")
+    try FileManager.default.createSymbolicLink(at: source, withDestinationURL: vanished)
+    #expect(itemState(at: source) == .brokenSymlink)
+
+    // 新挂载路径下已有完整数据
+    let newBase = root.appendingPathComponent("NewDisk", isDirectory: true)
+    _ = try makeDataDir(root: root, "NewDisk/WeChatData/xwechat_files", fileSizes: [512])
+
+    let vm = AppViewModel()
+    vm.defaults = defaults
+    vm.isWeChatRunning = { false }
+    vm.isAppBundleWritable = { true }
+    vm.resignRunner = { completion in completion(.success) }
+    vm.signatureVerifier = { .adhoc }
+    vm.containerRoot = root.appendingPathComponent("container", isDirectory: true)
+    vm.targetBase = root.appendingPathComponent("OldDisk", isDirectory: true)
+    vm.items = [ItemStatus(subdir: "Documents/xwechat_files", source: source,
+                           state: .brokenSymlink, size: 0, hasBackup: false, backupSize: 0)]
+
+    // 断链状态点更改也会进入 relocateConfirm，进而可改指
+    vm.chooseTarget()
+    #expect(vm.activeDialog == .relocateConfirm)
+    vm.applyNoTransferSelection(newBase)
+    #expect(vm.pendingRepointPresent == 1)
+    #expect(vm.pendingRepointMissing == 0)
+
+    vm.confirmRepoint()
+    #expect(await waitUntil { !vm.isBusy && itemState(at: source) == .migrated })
+    #expect(vm.targetBase == newBase)
+}
+
+/// 场景 10：全流程端到端仿真测试（含只读附件、.DS_Store、多目录、增量更新、还原进度条与双侧安全网保留）。
+@MainActor @Test func fullEndToEndSimulatedWeChatLifecycle() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("WeChatMoverTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let (defaults, cleanup) = makeIsolatedDefaults()
+    defer {
+        try? DirectoryCopier.removeItemResilient(at: root)
+        cleanup()
+    }
+
+    let container = root.appendingPathComponent("container", isDirectory: true)
+    let xwechat = try makeDataDir(root: root, "container/Documents/xwechat_files/wxid_01/msg/video", fileSizes: [2048, 4096])
+    let readonlyDir = root.appendingPathComponent("container/Documents/xwechat_files/wxid_01/opendata", isDirectory: true)
+    try FileManager.default.createDirectory(at: readonlyDir, withIntermediateDirectories: true)
+    try Data(repeating: 0x55, count: 1024).write(to: readonlyDir.appendingPathComponent("附件.zip"))
+    try Data([1, 2]).write(to: xwechat.appendingPathComponent(".DS_Store"))
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readonlyDir.path)
+
+    _ = try makeDataDir(root: root, "container/Documents/app_data", fileSizes: [512])
+    _ = try makeDataDir(root: root, "container/Library/Application Support/com.tencent.xinWeChat", fileSizes: [256])
+
+    let extBase = root.appendingPathComponent("ExternalAPFS", isDirectory: true)
+    try FileManager.default.createDirectory(at: extBase, withIntermediateDirectories: true)
+
+    let vm = AppViewModel()
+    vm.defaults = defaults
+    vm.isWeChatRunning = { false }
+    vm.isAppBundleWritable = { true }
+    vm.resignRunner = { completion in completion(.success) }
+    vm.signatureVerifier = { .adhoc }
+    vm.containerRoot = container
+    vm.applyTargetSelection(extBase)
+
+    let src1 = WeChatPaths.sourceDirectory(containerRoot: container, subdir: "Documents/xwechat_files")
+    let src2 = WeChatPaths.sourceDirectory(containerRoot: container, subdir: "Documents/app_data")
+    let src3 = WeChatPaths.sourceDirectory(containerRoot: container, subdir: "Library/Application Support/com.tencent.xinWeChat")
+    vm.items = [
+        ItemStatus(subdir: "Documents/xwechat_files", source: src1, state: .local, size: 7168, hasBackup: false, backupSize: 0),
+        ItemStatus(subdir: "Documents/app_data", source: src2, state: .local, size: 512, hasBackup: false, backupSize: 0),
+        ItemStatus(subdir: "Library/Application Support/com.tencent.xinWeChat", source: src3, state: .local, size: 256, hasBackup: false, backupSize: 0),
+    ]
+
+    // 1. 全量迁移
+    vm.startMigration()
+    #expect(await waitUntil { !vm.isBusy && itemState(at: src1) == .migrated && itemState(at: src2) == .migrated && itemState(at: src3) == .migrated })
+    #expect(vm.lastError == nil)
+    #expect(vm.progressTotalBytes == 7936)
+    let manifest = Fingerprint.readManifest(base: extBase)
+    #expect(manifest?.items.count == 3)
+
+    // 2. 模拟微信在外置盘写入新聊天记录
+    let extXwechat = WeChatPaths.targetDirectory(base: extBase, subdir: "Documents/xwechat_files")
+    try Data(repeating: 0x99, count: 1024).write(to: extXwechat.appendingPathComponent("new_chat_2026.db"))
+
+    // 3. 点还原外置 → 比对识别外置更新 → 从外置还原（带真实进度条，且双侧安全网均保留！）
+    vm.items = [
+        ItemStatus(subdir: "Documents/xwechat_files", source: src1, state: .migrated, size: 8192, hasBackup: true, backupSize: 7168),
+        ItemStatus(subdir: "Documents/app_data", source: src2, state: .migrated, size: 512, hasBackup: true, backupSize: 512),
+        ItemStatus(subdir: "Library/Application Support/com.tencent.xinWeChat", source: src3, state: .migrated, size: 256, hasBackup: true, backupSize: 256),
+    ]
+    vm.requestRestore()
+    #expect(await waitUntil { vm.activeDialog == .restoreConfirm && !vm.isBusy })
+    #expect(vm.restoreNote?.contains("外置数据比内置备份新") == true)
+
+    vm.confirmRestore()
+    #expect(await waitUntil { !vm.isBusy && itemState(at: src1) == .local && itemState(at: src2) == .local && itemState(at: src3) == .local })
+    #expect(vm.progressTotalBytes == 8960)
+    // 新聊天记录已回到本机，且本地 _backup 与外置副本均完整保留！
+    #expect(FileManager.default.fileExists(atPath: src1.appendingPathComponent("new_chat_2026.db").path))
+    #expect(FileManager.default.fileExists(atPath: WeChatPaths.backupDirectory(for: src1).path))
+    #expect(Migrator.isOverwriteBackup(WeChatPaths.backupDirectory(for: src1)))
+    #expect(FileManager.default.fileExists(atPath: extXwechat.path))
+
+    // 4. 确认无误后手动清理本地备份（含 0o555 只读目录）与外置数据
+    vm.items = [
+        ItemStatus(subdir: "Documents/xwechat_files", source: src1, state: .local, size: 8192, hasBackup: true, backupSize: 7168),
+        ItemStatus(subdir: "Documents/app_data", source: src2, state: .local, size: 512, hasBackup: true, backupSize: 512),
+        ItemStatus(subdir: "Library/Application Support/com.tencent.xinWeChat", source: src3, state: .local, size: 256, hasBackup: true, backupSize: 256),
+    ]
+    vm.deleteAllBackups()
+    #expect(await waitUntil { !vm.isBusy && !FileManager.default.fileExists(atPath: WeChatPaths.backupDirectory(for: src1).path) })
+    #expect(vm.canCleanExternalData)
+
+    vm.cleanExternalData()
+    #expect(await waitUntil { !vm.isBusy && !FileManager.default.fileExists(atPath: WeChatPaths.targetRoot(forBase: extBase).path) })
+    #expect(vm.lastError == nil)
+}
+
+/// 场景 11：跨文件系统 mtime 精度兼容（APFS 纳秒 vs HFS+ 1 秒 vs exFAT 2 秒）与旧版 manifest 向后兼容。
+@Test func fingerprintCrossFilesystemAndLegacyManifest() throws {
+    // 同一个 2 秒桶内的次秒精度截断应产生完全相同的哈希
+    let hAPFS = Fingerprint.fileHash(relativePath: "a/b.bin", size: 1024, mtime: 1_700_000_000.876543)
+    let hHFS = Fingerprint.fileHash(relativePath: "a/b.bin", size: 1024, mtime: 1_700_000_000.0)
+    let hExFAT = Fingerprint.fileHash(relativePath: "a/b.bin", size: 1024, mtime: 1_700_000_001.0)
+    let hDifferent = Fingerprint.fileHash(relativePath: "a/b.bin", size: 1024, mtime: 1_700_000_004.0)
+    #expect(hAPFS == hHFS)
+    #expect(hAPFS == hExFAT)
+    #expect(hAPFS != hDifferent)
+
+    // 旧版（无 fingerprintVersion）manifest 解码后仍可证明完整，比对时自动走双侧 v2 计算
+    try withTempDir { root in
+        let source = try makeDataDir(root: root, "container/Documents/xwechat_files", fileSizes: [256])
+        let base = root.appendingPathComponent("external", isDirectory: true)
+        let target = WeChatPaths.targetDirectory(base: base, subdir: "Documents/xwechat_files")
+        try Migrator.migrateItem(source: source, target: target)
+
+        let legacyJSON = """
+        {
+          "items": [
+            {
+              "fingerprint": { "fileCount": 1, "hash": 12345, "totalBytes": 256 },
+              "subdir": "Documents/xwechat_files"
+            }
+          ],
+          "migratedAt": "2026-08-19T10:00:00Z",
+          "toolVersion": "1.0.0"
+        }
+        """
+        try legacyJSON.data(using: .utf8)!.write(to: Fingerprint.manifestURL(base: base))
+        let item = ItemStatus(subdir: "Documents/xwechat_files", source: source,
+                              state: .migrated, size: 256, hasBackup: true, backupSize: 256)
+        // 两侧数据一致 → 降级双侧比对返回 .same（不被旧 hash 12345 误判为 differs）
+        #expect(AppViewModel.compareExternalWithBackup(items: [item], base: base) == .same)
+        // 外置有新文件 → 返回 .differs(externalProvenComplete: true)
+        try Data([1, 2, 3]).write(to: target.appendingPathComponent("new.bin"))
+        #expect(AppViewModel.compareExternalWithBackup(items: [item], base: base)
+                == .differs(externalProvenComplete: true))
+    }
 }

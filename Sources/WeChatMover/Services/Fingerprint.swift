@@ -5,6 +5,9 @@ import Foundation
 /// 用途：迁移时把指纹写入 manifest；还原前对比本地备份与外置数据是否一致
 /// （_backup 是迁移时刻的快照，指纹不同 = 迁移后外置盘有新写入）。
 enum Fingerprint {
+    /// 指纹算法版本（v2 将 mtime 量化到 2 秒粒度，兼容 APFS / HFS+ / exFAT 跨卷拷贝的次秒精度截断）。
+    static let currentVersion = 2
+
     struct Value: Equatable, Sendable, Codable {
         var fileCount: Int64
         var totalBytes: Int64
@@ -58,12 +61,14 @@ enum Fingerprint {
         return [path, "/private" + path]
     }
 
-    /// FNV-1a 混合（路径 + 大小 + mtime），改名/增删/内容变化均可检出。
+    /// FNV-1a 混合（路径 + 大小 + 2 秒粒度 mtime），改名/增删/内容变化均可检出，
+    /// 同时兼容 APFS（纳秒）↔ HFS+（1 秒）↔ exFAT（2 秒）跨卷拷贝时的 mtime 精度差异。
     static func fileHash(relativePath rel: String, size: Int64, mtime: Double) -> UInt64 {
         var h: UInt64 = 1469598103934665603
         for byte in rel.utf8 { h = (h ^ UInt64(byte)) &* 1099511628211 }
         h = (h ^ UInt64(bitPattern: size)) &* 1099511628211
-        h = (h ^ mtime.bitPattern) &* 1099511628211
+        let quantizedMtime = Int64(floor(mtime)) / 2
+        h = (h ^ UInt64(bitPattern: quantizedMtime)) &* 1099511628211
         return h
     }
 
@@ -88,6 +93,24 @@ enum Fingerprint {
         decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(MigrationManifest.self, from: data)
     }
+
+    /// 将本轮迁移项合并进已有清单（增量/更新迁移时保留先前已迁移项的指纹记录）。
+    static func mergedManifest(
+        existing: MigrationManifest?,
+        newItems: [MigrationManifest.Item],
+        toolVersion: String,
+        date: Date = Date()
+    ) -> MigrationManifest {
+        var bySubdir: [String: MigrationManifest.Item] = [:]
+        for item in existing?.items ?? [] {
+            bySubdir[item.subdir] = item
+        }
+        for item in newItems {
+            bySubdir[item.subdir] = item
+        }
+        let sorted = bySubdir.values.sorted { $0.subdir < $1.subdir }
+        return MigrationManifest(toolVersion: toolVersion, migratedAt: date, items: sorted)
+    }
 }
 
 /// 迁移清单：迁移完成时写入，逐项记录（目录名、迁移时刻的指纹）。
@@ -99,6 +122,8 @@ struct MigrationManifest: Codable, Equatable, Sendable {
     var toolVersion: String
     var migratedAt: Date
     var items: [Item]
+    /// 指纹版本（旧版清单缺失该字段，为 nil 时仍可证明迁移完整，但比对时自动降级双侧实时计算）。
+    var fingerprintVersion: Int? = Fingerprint.currentVersion
 
     func fingerprint(for subdir: String) -> Fingerprint.Value? {
         items.first { $0.subdir == subdir }?.fingerprint

@@ -14,6 +14,7 @@ enum BusyKind: Equatable {
     case restoringBackups    // 从本地 _backup 还原
     case overwriting         // 用外置数据覆盖内置
     case comparing           // 还原前比对数据新旧
+    case inspectingConflict  // 检查目标位置已有数据的完整性与大小
     case relocating          // 已迁移状态下更改目标位置：数据转移到新目录
     case repointing          // 不转移改指：仅换软链指向（新位置已有数据）
     case deletingBackups
@@ -21,6 +22,21 @@ enum BusyKind: Equatable {
     case cleaningExternal
     case quittingWeChat
     case resigning
+
+    /// 是否支持字节级实时进度条。
+    var supportsProgress: Bool {
+        switch self {
+        case .migrating, .restoring, .relocating, .overwriting:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 是否支持在拷贝阶段中途取消。
+    var isCancellable: Bool {
+        supportsProgress
+    }
 }
 
 /// 首要阻塞原因（主按钮禁用时在横幅里解释的就是它）。
@@ -29,8 +45,11 @@ enum Blocker: Equatable {
     case appStoreVersion
     case containerUnreadable
     case interruptedResidue
-    case diskDisconnected
+    case diskDisconnected(detail: String?)
     case noDestination
+    case destinationInsideContainer
+    case destinationUnsupportedRemote
+    case destinationReadOnly(fsType: String?)
     case insufficientSpace(need: Int64, free: Int64)
 }
 

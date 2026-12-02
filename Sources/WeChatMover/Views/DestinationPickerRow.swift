@@ -51,6 +51,7 @@ struct DestinationPickerRow: View {
             Spacer()
 
             Button("更改…") { vm.chooseTarget() }
+                .disabled(vm.isBusy || vm.isQuittingWeChat)
         }
         .cardStyle()
     }
@@ -78,17 +79,33 @@ struct DestinationPickerRow: View {
             )
         }
         .buttonStyle(.plain)
+        .disabled(vm.isBusy || vm.isQuittingWeChat)
     }
 
-    /// 行内校验错误（不弹连续 Alert）。
+    /// 行内校验提示（与横幅保持一致，不弹连续 Alert）。
     private var inlineProblem: String? {
         guard vm.targetBase != nil else { return nil }
-        if !vm.isTargetAPFS {
-            return "该磁盘格式不受支持，请选择 APFS 格式的磁盘。"
+        if vm.targetIsInsideContainer {
+            return "目标文件夹不能位于微信数据容器内部，请重新选择外置硬盘上的文件夹。"
+        }
+        if vm.targetIsRemoteOrCloud {
+            return "不支持网络硬盘（NAS/SMB）或云盘同步目录（iCloud/OneDrive），请选择直连 Mac 的本地外置硬盘。"
+        }
+        if vm.targetIsReadOnly {
+            if let fs = vm.targetFSType, fs.lowercased().contains("ntfs") {
+                return "目标硬盘为只读状态（macOS 默认无法写入 NTFS）。请在「磁盘工具」中备份后抹掉为 APFS，或更换其他硬盘。"
+            }
+            return "目标位置当前不可写（只读卷或权限不足），请更换可写的外置硬盘文件夹。"
+        }
+        if let fs = vm.targetFSType, !vm.isTargetAPFS {
+            return "目标磁盘格式为 \(fs)（非 APFS），可能出现空间膨胀或性能下降，强烈建议改用 APFS 格式。"
         }
         if vm.sizesLoaded, !vm.localItems.isEmpty,
            let free = vm.targetFreeSpace, free < vm.totalLocalSize {
             return "空间不足：至少需要 \(DiskProbe.formatBytes(vm.totalLocalSize))，当前可用 \(DiskProbe.formatBytes(free))。"
+        }
+        if vm.targetIsInternalVolume {
+            return "提示：当前所选文件夹位于 Mac 内置盘，迁移至此不会释放 Mac 内置空间。"
         }
         return nil
     }

@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 
 CLT_FRAMEWORKS="/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
 
-if [ -d "/Applications/Xcode.app" ] || xcode-select -p 2>/dev/null | grep -q "Xcode.app"; then
+if [ -d "/Applications/Xcode.app" ] || xcode-select -p 2>/dev/null | grep -qE "Xcode[^/]*\.app"; then
     exec swift test "$@"
 fi
 

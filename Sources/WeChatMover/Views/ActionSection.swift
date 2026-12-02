@@ -1,30 +1,80 @@
 import SwiftUI
 
-/// 操作区（规范 5.5/5.6）：迁移中是进度面板；平时是居中的单一主按钮，
-/// 按状态切换（迁移 / 还原外置数据 / 还原内置备份），同一时刻只显示一个。
+/// 操作区（规范 5.5/5.6）：拷贝类长操作中是进度面板（含字节进度、当前文件名与取消按钮）；
+/// 平时是居中的单一主按钮，按状态切换，同一时刻只显示一个。
 struct ActionSection: View {
     @EnvironmentObject var vm: AppViewModel
 
     var body: some View {
-        if vm.busyKind == .migrating {
-            progressPanel
+        if let kind = vm.busyKind, kind.supportsProgress {
+            progressPanel(kind: kind)
         } else {
             primaryButton
         }
     }
 
-    /// 迁移进度面板：与页面内容区等宽（横向拉满，与状态横幅同宽）；
-    /// 只保留步骤与说明文字，进度条与百分比以顶部横幅为准（不重复展示）。
-    private var progressPanel: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-            Text("正在复制微信数据")
-                .font(.headline)
-            Text("迁移期间请不要退出微信或拔出硬盘")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    /// 长耗时拷贝进度面板：与页面内容区等宽；显示当前阶段、已拷贝/总大小、当前文件名与「取消」按钮。
+    private func progressPanel(kind: BusyKind) -> some View {
+        HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
+                Text(panelTitle(for: kind))
+                    .font(.headline)
+                if vm.progressTotalBytes > 0 {
+                    Text(progressDetailText)
+                        .font(.callout)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Text(panelHint(for: kind))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: DesignTokens.Spacing.sm)
+            if kind.isCancellable {
+                Button(vm.isCancelling ? "正在取消…" : "取消") {
+                    vm.cancelCurrentOperation()
+                }
+                .disabled(vm.isCancelling)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardStyle()
+    }
+
+    private var progressDetailText: String {
+        let copied = DiskProbe.formatBytes(min(vm.progressCopiedBytes, vm.progressTotalBytes))
+        let total = DiskProbe.formatBytes(vm.progressTotalBytes)
+        if vm.progressCurrentItem.isEmpty {
+            return "已拷贝 \(copied) / \(total)"
+        }
+        return "已拷贝 \(copied) / \(total) · \(vm.progressCurrentItem)"
+    }
+
+    private func panelTitle(for kind: BusyKind) -> String {
+        switch kind {
+        case .migrating: return "正在拷贝微信数据到外置硬盘"
+        case .restoring: return "正在从外置硬盘还原微信数据"
+        case .relocating: return "正在转移微信数据到新位置"
+        case .overwriting: return "正在用外置数据覆盖 Mac 内置数据"
+        default: return "正在处理微信数据"
+        }
+    }
+
+    private func panelHint(for kind: BusyKind) -> String {
+        switch kind {
+        case .migrating:
+            return "迁移期间请不要打开微信或拔出硬盘；随时可点右侧「取消」安全中止。"
+        case .restoring:
+            return "还原期间请不要打开微信或拔出硬盘；外置数据与本地备份均不会被自动删除。"
+        case .relocating:
+            return "转移期间请不要打开微信或拔出硬盘；校验通过前原位置数据不会清除。"
+        case .overwriting:
+            return "覆盖期间请不要打开微信或拔出硬盘；校验通过后原内置数据会先保留为 _backup。"
+        default:
+            return "处理期间请不要打开微信或拔出硬盘。"
+        }
     }
 
     /// 居中的单一主按钮（微信绿大按钮，高约 40pt）。

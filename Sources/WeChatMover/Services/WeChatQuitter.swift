@@ -1,29 +1,40 @@
 import Foundation
 import AppKit
+import Darwin
 
-/// 退出微信：优先优雅退出（AppleScript quit），等几秒仍未退出再强制结束。
-/// 强杀的是自己用户的进程，不需要管理员权限。
+/// 退出微信：优先使用 Cocoa `NSRunningApplication.terminate()` 优雅退出（无需触发自动化权限弹窗），
+/// 必要时回退到强杀（`forceTerminate` + `SIGKILL`），并同步结束小程序/Web 辅助进程，释放文件句柄。
+/// 结束的均是当前用户的进程，不需要管理员权限。
 enum WeChatQuitter {
     static let appName = "WeChat"
+    static let helperBundleIDs = [
+        "com.tencent.xinWeChat.WeChatAppEx",
+        "com.tencent.xinWeChat.WeChatMacPlugin",
+    ]
 
-    /// 优雅退出：AppleScript `tell application "WeChat" to quit`。
-    /// 可能触发「自动化」权限弹窗，调用方负责在此之前激活本 App。
+    /// 优雅退出：优先用 NSRunningApplication.terminate()，不触发 macOS「自动化」授权弹窗。
     static func requestGracefulQuit() {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "tell application \"\(appName)\" to quit"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try? process.run()
-        process.waitUntilExit()
-    }
-
-    /// 强制结束当前用户的全部微信进程（kill，无需提权）。
-    static func forceKill() {
         for app in NSRunningApplication.runningApplications(
             withBundleIdentifier: WeChatDetector.bundleID
         ) {
-            app.forceTerminate()
+            app.terminate()
+        }
+        for helperID in helperBundleIDs {
+            for helper in NSRunningApplication.runningApplications(withBundleIdentifier: helperID) {
+                helper.terminate()
+            }
+        }
+    }
+
+    /// 强制结束当前用户的全部微信主进程与辅助进程（无需提权）。
+    static func forceKill() {
+        let targets = [WeChatDetector.bundleID] + helperBundleIDs
+        for id in targets {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) {
+                if !app.forceTerminate(), app.processIdentifier > 0 {
+                    _ = Darwin.kill(app.processIdentifier, SIGKILL)
+                }
+            }
         }
     }
 
