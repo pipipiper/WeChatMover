@@ -56,6 +56,7 @@ final class AppViewModel: ObservableObject {
     @Published var targetBase: URL? = nil
     @Published var targetFSType: String? = nil
     @Published var targetFreeSpace: Int64? = nil
+    @Published var targetTotalSpace: Int64? = nil
     @Published var targetIsReadOnly = false
     @Published var targetIsRemoteOrCloud = false
     @Published var targetIsInsideContainer = false
@@ -693,6 +694,7 @@ final class AppViewModel: ObservableObject {
     private struct TargetProbeResult: Sendable {
         var fsType: String?
         var freeSpace: Int64?
+        var totalSpace: Int64?
         var isReadOnly: Bool
         var isRemoteOrCloud: Bool
         var isInsideContainer: Bool
@@ -703,6 +705,7 @@ final class AppViewModel: ObservableObject {
         let exists = FileManager.default.fileExists(atPath: path)
         let fsType = exists ? DiskProbe.volumeFSType(path: path) : nil
         let free = exists ? DiskProbe.freeSpace(path: path) : nil
+        let total = exists ? DiskProbe.totalSpace(path: path) : nil
         let isReadOnly = exists ? DiskProbe.isVolumeReadOnly(path: path) : false
         let isRemoteOrCloud = DiskProbe.isCloudSyncPath(path) || (exists && DiskProbe.isNetworkVolume(path: path))
         let isInsideContainer = DiskProbe.isPathInside(path, directory: containerRoot)
@@ -710,6 +713,7 @@ final class AppViewModel: ObservableObject {
         return TargetProbeResult(
             fsType: fsType,
             freeSpace: free,
+            totalSpace: total,
             isReadOnly: isReadOnly,
             isRemoteOrCloud: isRemoteOrCloud,
             isInsideContainer: isInsideContainer,
@@ -818,6 +822,7 @@ final class AppViewModel: ObservableObject {
         homeFreeSpace = homeFree
         targetFSType = probe?.fsType
         targetFreeSpace = probe?.freeSpace
+        targetTotalSpace = probe?.totalSpace
         targetIsReadOnly = probe?.isReadOnly ?? false
         targetIsRemoteOrCloud = probe?.isRemoteOrCloud ?? false
         targetIsInsideContainer = probe?.isInsideContainer ?? false
@@ -870,6 +875,7 @@ final class AppViewModel: ObservableObject {
         guard let base = targetBase else {
             targetFSType = nil
             targetFreeSpace = nil
+            targetTotalSpace = nil
             targetIsReadOnly = false
             targetIsRemoteOrCloud = false
             targetIsInsideContainer = false
@@ -879,6 +885,7 @@ final class AppViewModel: ObservableObject {
         let probe = Self.probeTarget(path: base.path, containerRoot: containerRoot)
         targetFSType = probe.fsType
         targetFreeSpace = probe.freeSpace
+        targetTotalSpace = probe.totalSpace
         targetIsReadOnly = probe.isReadOnly
         targetIsRemoteOrCloud = probe.isRemoteOrCloud
         targetIsInsideContainer = probe.isInsideContainer

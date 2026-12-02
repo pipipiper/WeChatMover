@@ -80,6 +80,13 @@ enum DiskProbe {
         return free
     }
 
+    /// 路径所在卷的总容量（字节，用于磁盘容量进度条展示）。
+    static func totalSpace(path: String) -> Int64? {
+        guard let attrs = try? FileManager.default.attributesOfFileSystem(forPath: path),
+              let total = attrs[.systemSize] as? Int64 else { return nil }
+        return total
+    }
+
     /// 递归统计目录内普通文件数与总字节数（不跟随符号链接，跳过隐藏文件）。
     static func directoryStats(at url: URL) -> DirectoryStats {
         let fm = FileManager.default

@@ -1,24 +1,36 @@
 import SwiftUI
 
-/// 操作区（规范 5.5/5.6）：拷贝类长操作中是进度面板（含字节进度、当前文件名与取消按钮）；
-/// 平时是居中的单一主按钮，按状态切换，同一时刻只显示一个。
+/// 操作区：拷贝类长操作中是带进度细节与取消键的卡片；平时是居中微信绿渐变主按钮。
 struct ActionSection: View {
     @EnvironmentObject var vm: AppViewModel
 
     var body: some View {
         if let kind = vm.busyKind, kind.supportsProgress {
             progressPanel(kind: kind)
-        } else {
+        } else if vm.primaryAction != .none {
             primaryButton
+                .padding(.vertical, 2)
         }
     }
 
-    /// 长耗时拷贝进度面板：与页面内容区等宽；显示当前阶段、已拷贝/总大小、当前文件名与「取消」按钮。
+    /// 长耗时拷贝进度面板：图标 + 当前阶段/已拷贝大小/当前文件名 + 「取消」按钮。
     private func progressPanel(kind: BusyKind) -> some View {
         HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
-            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
-                Text(panelTitle(for: kind))
-                    .font(.headline)
+            IconBadge(
+                symbol: "arrow.triangle.2.circlepath",
+                color: DesignTokens.Colors.info,
+                size: 38,
+                iconFont: .system(size: 16, weight: .semibold)
+            )
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(panelTitle(for: kind))
+                        .font(.system(size: 14, weight: .semibold))
+                    StatusPill(
+                        text: "\(Int((vm.progress * 100).rounded()))%",
+                        tone: .info
+                    )
+                }
                 if vm.progressTotalBytes > 0 {
                     Text(progressDetailText)
                         .font(.callout)
@@ -36,6 +48,7 @@ struct ActionSection: View {
                 Button(vm.isCancelling ? "正在取消…" : "取消") {
                     vm.cancelCurrentOperation()
                 }
+                .controlSize(.regular)
                 .disabled(vm.isCancelling)
             }
         }
@@ -77,34 +90,37 @@ struct ActionSection: View {
         }
     }
 
-    /// 居中的单一主按钮（微信绿大按钮，高约 40pt）。
+    /// 居中的单一主按钮（微信绿渐变 + 柔和投影 + 图标）。
     @ViewBuilder
     private var primaryButton: some View {
         HStack {
             Spacer()
             switch vm.primaryAction {
             case .migrate:
-                Button(vm.primaryActionTitle) { vm.requestMigration() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(DesignTokens.Colors.accent)
-                    .controlSize(.large)
-                    .frame(minWidth: 220, minHeight: 40)
-                    .disabled(!vm.canMigrate)
-                    .keyboardShortcut(.defaultAction)
+                Button {
+                    vm.requestMigration()
+                } label: {
+                    Label(vm.primaryActionTitle, systemImage: "externaldrive.fill.badge.plus")
+                }
+                .buttonStyle(ProminentWeChatButtonStyle())
+                .disabled(!vm.canMigrate)
+                .keyboardShortcut(.defaultAction)
             case .restore:
-                Button("还原外置存储数据到 Mac…") { vm.requestRestore() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(DesignTokens.Colors.accent)
-                    .controlSize(.large)
-                    .frame(minWidth: 220, minHeight: 40)
-                    .disabled(!vm.canRestore)
+                Button {
+                    vm.requestRestore()
+                } label: {
+                    Label("还原外置存储数据到 Mac…", systemImage: "arrow.uturn.backward.circle.fill")
+                }
+                .buttonStyle(ProminentWeChatButtonStyle())
+                .disabled(!vm.canRestore)
             case .restoreBackups:
-                Button("还原内置存储数据到 Mac…") { vm.requestRestoreBackups() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(DesignTokens.Colors.accent)
-                    .controlSize(.large)
-                    .frame(minWidth: 220, minHeight: 40)
-                    .disabled(!vm.canRestoreBackups)
+                Button {
+                    vm.requestRestoreBackups()
+                } label: {
+                    Label("还原内置存储数据到 Mac…", systemImage: "internaldrive")
+                }
+                .buttonStyle(ProminentWeChatButtonStyle())
+                .disabled(!vm.canRestoreBackups)
             case .none:
                 EmptyView()
             }
@@ -113,72 +129,115 @@ struct ActionSection: View {
     }
 }
 
-/// 管理行（次级入口，弱化小号按钮）：本地备份（占用 + 恢复 + 清理）/ 还原 / 清理外置数据。
+/// 数据管理分组卡片（macOS 系统设置风格分组行 + 柔光图标底托 + 分割线）。
 struct ManageSection: View {
     @EnvironmentObject var vm: AppViewModel
 
     var body: some View {
         if showRestoreRow || !vm.backupItems.isEmpty || vm.hasExternalData {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                if showRestoreRow {
-                    HStack(spacing: DesignTokens.Spacing.xs) {
-                        Image(systemName: "arrow.uturn.backward")
-                            .foregroundStyle(.secondary)
-                        Text("部分数据已外置，可从外置硬盘还原回 Mac")
-                            .font(.callout)
-                        Spacer()
-                        Button("还原外置存储数据到 Mac…") { vm.requestRestore() }
-                            .controlSize(.small)
-                            .disabled(!vm.canRestore)
-                    }
-                }
-                // 本地备份行：占用大小 +（适用时）恢复 + 清理，同一行承载
-                if !vm.backupItems.isEmpty {
-                    HStack(spacing: DesignTokens.Spacing.xs) {
-                        Image(systemName: "internaldrive")
-                            .foregroundStyle(.secondary)
-                        Text("本地备份占用 \(vm.sizesLoaded ? DiskProbe.formatBytes(vm.totalBackupSize) : "统计中…")")
-                            .font(.callout)
-                            .monospacedDigit()
-                        Spacer()
-                        // 「还原内置存储数据到 Mac…」是中央主按钮时（backupOnly 状态）这里不重复显示
-                        if showRestoreBackupsButton {
-                            Button("还原内置存储数据到 Mac…") { vm.requestRestoreBackups() }
+                Text("数据与备份管理")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                VStack(spacing: 0) {
+                    if showRestoreRow {
+                        manageRow(
+                            symbol: "arrow.uturn.backward",
+                            color: DesignTokens.Colors.info,
+                            title: "部分数据已外置",
+                            subtitle: "可将已外置的数据完整还原回 Mac 内置盘"
+                        ) {
+                            Button("还原外置存储数据到 Mac…") { vm.requestRestore() }
                                 .controlSize(.small)
-                                .disabled(!vm.canRestoreBackups)
-                                .help("从本地备份还原：放弃迁移，回到 Mac 上的旧数据（不需要外置硬盘）")
+                                .disabled(!vm.canRestore)
                         }
-                        Button("清理备份…") { vm.activeDialog = .backupConfirm }
-                            .controlSize(.small)
-                            .disabled(!vm.canDeleteBackups)
+                        if !vm.backupItems.isEmpty || vm.hasExternalData {
+                            Divider().padding(.leading, 44)
+                        }
+                    }
+
+                    if !vm.backupItems.isEmpty {
+                        manageRow(
+                            symbol: "internaldrive",
+                            color: DesignTokens.Colors.warning,
+                            title: "本地备份（_backup）",
+                            subtitle: "占用 \(vm.sizesLoaded ? DiskProbe.formatBytes(vm.totalBackupSize) : "统计中…") · 确认微信正常后清理即可释放 Mac 空间"
+                        ) {
+                            if showRestoreBackupsButton {
+                                Button("还原内置备份…") { vm.requestRestoreBackups() }
+                                    .controlSize(.small)
+                                    .disabled(!vm.canRestoreBackups)
+                                    .help("从本地备份还原：放弃迁移，回到 Mac 上的旧数据（不需要外置硬盘）")
+                            }
+                            Button("清理备份…") { vm.activeDialog = .backupConfirm }
+                                .controlSize(.small)
+                                .disabled(!vm.canDeleteBackups)
+                        }
+                        if vm.hasExternalData {
+                            Divider().padding(.leading, 44)
+                        }
+                    }
+
+                    if vm.hasExternalData {
+                        manageRow(
+                            symbol: "externaldrive",
+                            color: DesignTokens.Colors.accent,
+                            title: "外置硬盘数据（WeChatData）",
+                            subtitle: "占用 \(vm.externalDataSize.map(DiskProbe.formatBytes) ?? "统计中…")"
+                                + (vm.canCleanExternalData || vm.isBusy ? "" : " · 还原数据到 Mac 后可清理")
+                        ) {
+                            Button("用外置覆盖内置…") { vm.requestOverwriteWithExternal() }
+                                .controlSize(.small)
+                                .disabled(!vm.canOverwriteLocalWithExternal)
+                                .help(vm.canOverwriteLocalWithExternal
+                                      ? "用外置硬盘上的数据覆盖 Mac 内置盘现有数据（先备份为 _backup）"
+                                      : "还原数据到 Mac 后可用")
+                            Button("清理外置数据…") { vm.requestCleanExternalData() }
+                                .controlSize(.small)
+                                .disabled(!vm.canCleanExternalData)
+                                .help(vm.canCleanExternalData
+                                      ? "删除外置硬盘上的 WeChatData"
+                                      : "还原数据到 Mac 后可清理")
+                        }
                     }
                 }
-                if vm.hasExternalData {
-                    HStack(spacing: DesignTokens.Spacing.xs) {
-                        Image(systemName: "externaldrive")
-                            .foregroundStyle(.secondary)
-                        Text("外置数据占用 \(vm.externalDataSize.map(DiskProbe.formatBytes) ?? "统计中…")"
-                             + (vm.canCleanExternalData || vm.isBusy ? "" : " · 还原数据到 Mac 后可清理"))
-                            .font(.callout)
-                            .monospacedDigit()
-                        Spacer()
-                        Button("用外置数据覆盖内置…") { vm.requestOverwriteWithExternal() }
-                            .controlSize(.small)
-                            .disabled(!vm.canOverwriteLocalWithExternal)
-                            .help(vm.canOverwriteLocalWithExternal
-                                  ? "用外置硬盘上的数据覆盖 Mac 内置盘现有数据（先备份为 _backup）"
-                                  : "还原数据到 Mac 后可用")
-                        Button("清理外置数据…") { vm.requestCleanExternalData() }
-                            .controlSize(.small)
-                            .disabled(!vm.canCleanExternalData)
-                            .help(vm.canCleanExternalData
-                                  ? "删除外置硬盘上的 WeChatData"
-                                  : "还原数据到 Mac 后可清理")
-                    }
-                }
+                .cardStyle(padding: 0)
             }
-            .cardStyle()
         }
+    }
+
+    private func manageRow<Actions: View>(
+        symbol: String,
+        color: Color,
+        title: String,
+        subtitle: String,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
+            IconBadge(
+                symbol: symbol,
+                color: color,
+                size: 32,
+                iconFont: .system(size: 14, weight: .semibold)
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.callout.weight(.medium))
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: DesignTokens.Spacing.sm)
+            HStack(spacing: 6) {
+                actions()
+            }
+        }
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .padding(.vertical, 12)
     }
 
     /// 「还原内置存储数据到 Mac…」是中央主按钮时（backupOnly 状态），行内不重复显示。

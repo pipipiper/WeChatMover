@@ -8,10 +8,11 @@ struct WeChatMoverApp: App {
         WindowGroup("WeChatMover") {
             ContentView()
                 .environmentObject(viewModel)
-                .frame(minWidth: 760, minHeight: 580)
+                .frame(minWidth: 780, minHeight: 620)
                 .onAppear { viewModel.refresh() }
         }
-        .defaultSize(width: 920, height: 720)
-        .windowResizability(.contentSize)
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .defaultSize(width: 900, height: 740)
     }
 }

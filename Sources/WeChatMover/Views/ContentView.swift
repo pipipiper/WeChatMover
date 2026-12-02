@@ -1,32 +1,51 @@
 import SwiftUI
 import AppKit
 
-/// 仪表盘根视图：PageHeader → ReadinessBanner → 摘要卡片 → 目标选择器
-/// → 单一主操作区 → 可折叠日志；窗口底部固定 GitHub 链接条。
-/// View 只消费展示模型。
+/// 仪表盘根视图：柔和氛围渐变底 + 品牌页头 → 就绪横幅 → 三联摘要卡片 → 目标磁盘选择器
+/// → 主操作/进度区 → 数据管理分组 → 日志控制台；底部固定轻量 GitHub 链接条。
 struct ContentView: View {
     @EnvironmentObject var vm: AppViewModel
+    @State private var footerHovered = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
-                    pageHeader
-                    ReadinessBanner(model: vm.banner)
-                    StatusSummaryGrid()
-                    DestinationPickerRow()
-                    ActionSection()
-                    ManageSection()
-                    LogDisclosureGroup()
+        ZStack(alignment: .top) {
+            DesignTokens.Colors.background.ignoresSafeArea()
+
+            // 顶部极轻氛围色带，随当前状态色调自然过渡
+            LinearGradient(
+                colors: [
+                    DesignTokens.toneColor(vm.banner.tone).opacity(0.07),
+                    DesignTokens.Colors.background.opacity(0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 190)
+            .ignoresSafeArea()
+            .animation(.easeInOut(duration: 0.35), value: vm.banner.tone)
+
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                        pageHeader
+                        ReadinessBanner(model: vm.banner)
+                        StatusSummaryGrid()
+                        DestinationPickerRow()
+                        ActionSection()
+                        ManageSection()
+                        LogDisclosureGroup()
+                    }
+                    .padding(.horizontal, DesignTokens.Spacing.xl)
+                    .padding(.top, DesignTokens.Spacing.md)
+                    .padding(.bottom, DesignTokens.Spacing.xl)
+                    .frame(maxWidth: 940)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(DesignTokens.Spacing.xl)
-                .frame(maxWidth: 960)
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Divider().opacity(0.6)
+                githubFooter
             }
-            Divider()
-            githubFooter
         }
-        .background(DesignTokens.Colors.background)
         .toolbar { toolbarItems }
         .alert(item: alertOnlyDialog, content: dialog)
         // 三选项弹窗用 confirmationDialog（Alert 只支持两个按钮），
@@ -165,18 +184,44 @@ struct ContentView: View {
         )
     }
 
-    /// 规范 5.1：标题 + 副标题，不重复完整产品名。
+    /// 品牌页头：应用图标 + 标题/副标题 + 右侧当前运行模式胶囊。
     private var pageHeader: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxs) {
-            Text("微信数据迁移")
-                .font(.title2.weight(.semibold))
-            Text("将微信数据安全迁移到外置硬盘，释放 Mac 空间。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+        HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
+            if let appIcon = NSApp?.applicationIconImage {
+                Image(nsImage: appIcon)
+                    .resizable()
+                    .frame(width: 42, height: 42)
+                    .shadow(color: DesignTokens.Colors.cardShadow.opacity(0.12), radius: 5, x: 0, y: 2)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("微信数据迁移")
+                    .font(.system(size: 21, weight: .bold))
+                Text("将微信数据安全迁移到外置硬盘，释放 Mac 内置空间")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            headerModeBadge
         }
     }
 
-    /// 窗口底部固定的 GitHub 仓库链接（mark 为模板渲染，深浅色自适应）。
+    private var headerModeBadge: some View {
+        let (text, tone, symbol): (String, StatusTone, String) = {
+            if !vm.brokenItems.isEmpty {
+                return ("外置硬盘未连接", .warning, "externaldrive.badge.exclamationmark")
+            }
+            if !vm.migratedItems.isEmpty {
+                return ("数据已外置", .success, "externaldrive.fill.badge.checkmark")
+            }
+            if !vm.localItems.isEmpty {
+                return ("数据位于 Mac", .neutral, "internaldrive")
+            }
+            return ("检测中", .neutral, "magnifyingglass")
+        }()
+        return StatusPill(text: text, tone: tone, symbol: symbol)
+    }
+
+    /// 窗口底部固定的 GitHub 仓库链接。
     private var githubFooter: some View {
         Button {
             NSWorkspace.shared.open(URL(string: "https://github.com/pipipiper/WeChatMover")!)
@@ -185,17 +230,19 @@ struct ContentView: View {
                 if let mark = Self.githubMark {
                     Image(nsImage: mark)
                         .resizable()
-                        .frame(width: 14, height: 14)
+                        .frame(width: 13, height: 13)
                 }
                 Text("github.com/pipipiper/WeChatMover")
                     .font(.caption)
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(footerHovered ? .primary : .secondary)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, DesignTokens.Spacing.xs)
+            .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .background(DesignTokens.Colors.surface.opacity(0.65))
+        .onHover { footerHovered = $0 }
         .help("在 GitHub 上查看源码与使用指南")
     }
 
@@ -207,14 +254,14 @@ struct ContentView: View {
         return img
     }()
 
-    /// Toolbar 右侧：刷新（图标 + Tooltip）、帮助。
+    /// Toolbar 右侧：刷新、帮助菜单。
     @ToolbarContentBuilder
     private var toolbarItems: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             Button { vm.refresh() } label: {
                 Image(systemName: "arrow.clockwise")
             }
-            .help("刷新")
+            .help("刷新状态")
             .accessibilityLabel("刷新")
 
             Menu {
@@ -226,7 +273,7 @@ struct ContentView: View {
             } label: {
                 Image(systemName: "questionmark.circle")
             }
-            .help("帮助")
+            .help("帮助与授权指南")
             .accessibilityLabel("帮助")
         }
     }
@@ -251,7 +298,6 @@ struct ContentView: View {
                 primaryButton: .default(Text("退出微信并开始迁移")) { vm.confirmMigration() },
                 secondaryButton: .cancel())
         case .relocateConfirm, .repointChoice:
-            // 由 confirmationDialog 呈现（Alert 只支持两个按钮），不会走到这里
             return Alert(title: Text("更改目标位置"))
         case .relocateExecute:
             let size = vm.externalDataSize.map { "约 \(DiskProbe.formatBytes($0))" } ?? ""
@@ -275,7 +321,6 @@ struct ContentView: View {
                 primaryButton: .destructive(Text("确认还原")) { vm.confirmRestore() },
                 secondaryButton: .cancel())
         case .restoreSameChoice, .restoreNewerChoice, .restoreUncertainChoice:
-            // 由 confirmationDialog 呈现（Alert 不支持三个按钮），不会走到这里
             return Alert(title: Text("还原方式选择"))
         case .backupRestoreConfirm:
             return Alert(
@@ -290,7 +335,6 @@ struct ContentView: View {
                 primaryButton: .destructive(Text("删除")) { vm.deleteAllBackups() },
                 secondaryButton: .cancel())
         case .existingTarget:
-            // 由 confirmationDialog 呈现（三个选项），不会走到这里
             return Alert(title: Text("目标位置已有数据"))
         case .cleanExternal:
             return Alert(
