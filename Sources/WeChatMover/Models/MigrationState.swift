@@ -724,7 +724,10 @@ final class AppViewModel: ObservableObject {
     func refresh() {
         refreshGeneration += 1
         let gen = refreshGeneration
-        isLoading = true
+        // 仅首次尚未加载出微信信息时显示"检查中…"，避免刷新/重签名后安全卡片闪烁回"检查中…"
+        if !wechat.isInstalled && wechat.version == nil {
+            isLoading = true
+        }
         sizesLoaded = false
         let containerRoot = self.containerRoot
         let savedTarget = defaults.string(forKey: DefaultsKey.targetBasePath)

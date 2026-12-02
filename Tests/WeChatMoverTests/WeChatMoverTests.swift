@@ -545,7 +545,7 @@ private final class QuitFixture: @unchecked Sendable {
 
 @Test func terminalFallbackCommand() {
     #expect(CodeSigner.terminalCommand
-            == "sudo codesign --sign - --force --deep /Applications/WeChat.app")
+            == "sudo xattr -dr com.apple.FinderInfo /Applications/WeChat.app 2>/dev/null; sudo codesign --sign - --force --deep /Applications/WeChat.app")
 }
 
 // MARK: - 目标冲突路径安全检查（纯逻辑）
@@ -2700,4 +2700,49 @@ private func makeOverwriteFixture(
         #expect(AppViewModel.compareExternalWithBackup(items: [item], base: base)
                 == .differs(externalProvenComplete: true))
     }
+}
+
+/// 场景 12：.app 带有 com.apple.FinderInfo 扩展属性或 .DS_Store（macOS 拖拽/更新微信常见残留）时，
+/// 裸跑 codesign 会报 detritus not allowed 失败；CodeSigner.resignApp 应先定向清理残留再签名并复核通过。
+@Test func resignFixtureAppWithFinderInfoDetritus() async throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("WeChatMoverTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let app = try makeSignableFixtureApp(root: root)
+
+    // 给假 .app 注入真实 32 字节 com.apple.FinderInfo xattr 与 .DS_Store（复现真实微信 4.2.1 报错）
+    var finderInfo = [UInt8](repeating: 0, count: 32)
+    finderInfo[8] = 0x04
+    let setRC = setxattr(app.path, "com.apple.FinderInfo", &finderInfo, finderInfo.count, 0, XATTR_NOFOLLOW)
+    #expect(setRC == 0)
+    try Data([0, 0, 1]).write(to: app.appendingPathComponent("Contents/.DS_Store"))
+
+    // 1. 验证不清理时直接 codesign 确实会失败（detritus not allowed）
+    let rawResult: CodeSigner.ResignResult = await withCheckedContinuation { cont in
+        CodeSigner.run(
+            executableURL: URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: CodeSigner.codesignArguments(for: app.path)
+        ) { cont.resume(returning: $0) }
+    }
+    if case .failed(let msg) = rawResult {
+        #expect(msg.contains("detritus not allowed"))
+    } else {
+        Issue.record("带 FinderInfo 裸跑 codesign 预期失败，实际 \(rawResult)")
+    }
+
+    // 2. 使用 CodeSigner.resignApp：自动定向清理 FinderInfo + .DS_Store 后签名成功并通过复核
+    let fixedResult: CodeSigner.ResignResult = await withCheckedContinuation { cont in
+        CodeSigner.resignApp(at: app.path) { cont.resume(returning: $0) }
+    }
+    #expect(fixedResult == .success)
+    #expect(WeChatDetector.signatureStatus(appURL: app) == .adhoc)
+    #expect(!FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/.DS_Store").path))
+
+    // 3. 验证 parseResult 会过滤无害首行 replacing existing signature，直接暴露真实错误
+    let parsed = CodeSigner.parseResult(
+        status: 1,
+        stderr: "/Applications/WeChat.app: replacing existing signature\n/Applications/WeChat.app: resource fork, Finder information, or similar detritus not allowed\n"
+    )
+    #expect(parsed == .failed("/Applications/WeChat.app: resource fork, Finder information, or similar detritus not allowed"))
 }

@@ -137,7 +137,7 @@ struct ManageSection: View {
                     HStack(spacing: DesignTokens.Spacing.xs) {
                         Image(systemName: "internaldrive")
                             .foregroundStyle(.secondary)
-                        Text("本地备份占用 \(DiskProbe.formatBytes(vm.totalBackupSize))")
+                        Text("本地备份占用 \(vm.sizesLoaded ? DiskProbe.formatBytes(vm.totalBackupSize) : "统计中…")")
                             .font(.callout)
                             .monospacedDigit()
                         Spacer()

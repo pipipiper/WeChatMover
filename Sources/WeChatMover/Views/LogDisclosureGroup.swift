@@ -46,7 +46,7 @@ struct LogDisclosureGroup: View {
                     .font(.headline)
                 if !expanded, let last = vm.logs.last {
                     Spacer()
-                    Text(LogPresentation.parse(last).text)
+                    Text(LogPresentation.parse(last).text.replacingOccurrences(of: "\n", with: " · "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
